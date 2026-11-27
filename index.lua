@@ -1,0 +1,1675 @@
+-- Official Telegram Bot API channel plugin for Bazaar Compute 0.4 (Lua 5.5).
+
+local task = require("bazaar.task")
+local timers = require("bazaar.timers")
+local time = require("bazaar.time")
+local crypto = require("bazaar.crypto")
+local log = require("bazaar.log")
+local secrets = require("bazaar.secrets")
+local kv = require("bazaar.kv")
+local okAttachments, attachments = pcall(function()
+  return require("bazaar.attachments")
+end)
+if not okAttachments then
+  attachments = nil
+end
+
+local api = require("./api")
+local markdown = require("./markdown")
+local outbound = require("./outbound")
+
+local KV_OFFSET_KEY = "tg:offset"
+local KV_HANDLE_PREFIX = "tg:handle:"
+local KV_TOPIC_PREFIX = "tg:topic:"
+
+local DEFAULT_POLL_TIMEOUT_SEC = 50
+local STARTUP_TIMEOUT_MS = 60000
+local MAX_BACKOFF_MS = 30000
+local TYPING_REFRESH_MS = 4000
+local DISCONNECT_EDIT_TIMEOUT_MS = 3000
+local RESOLVED_TOKEN_LIMIT = 256
+local MAX_RICH_BLOCKS = 500
+local MAX_RICH_DEPTH = 16
+
+local ALLOWED_CHAT_TYPES = {
+  private = true,
+  group = true,
+  supergroup = true,
+}
+
+local RICH_MEDIA_SPECS = {
+  video = { "mp4", "video/mp4" },
+  animation = { "mp4", "video/mp4" },
+  audio = { "mp3", "audio/mpeg" },
+  voice_note = { "ogg", "audio/ogg" },
+}
+
+local client = nil
+local botIdentity = nil
+local emitFn = nil
+local stopping = false
+local connectAbort = nil
+local pollAbort = nil
+local activeSleepTimer = nil
+local pollTimeoutSec = DEFAULT_POLL_TIMEOUT_SEC
+local startedAtSec = 0
+
+-- In-memory caches backed by bazaar.kv.
+local topicNameCache = {} -- "<chatId>:<topicId>" -> sanitized topic name
+local handleCache = {} -- lowercased username -> numeric user id string
+
+-- Interactive prompts state.
+local activePrompts = {} -- token -> entry
+local promptTokensById = {} -- promptId -> token
+local resolvedPromptTokens = {} -- token -> status label
+local resolvedTokenOrder = {} -- FIFO order list bounded at RESOLVED_TOKEN_LIMIT
+
+-- Per-target typing refresh loops.
+local typingLoops = {} -- targetKey -> { cancelled, timer }
+
+local function interruptibleSleep(ms)
+  if stopping then
+    return
+  end
+  local delay = api.clampDelayMs(ms)
+  if delay <= 0 then
+    return
+  end
+  local timer <close> = timers.create(delay)
+  activeSleepTimer = timer
+  pcall(function()
+    timer:wait()
+  end)
+  if activeSleepTimer == timer then
+    activeSleepTimer = nil
+  end
+end
+
+local function awaitAllSettled(fns)
+  if #fns == 0 then
+    return
+  end
+  local tasks = {}
+  for i = 1, #fns do
+    tasks[i] = { fns[i] }
+  end
+  for _ in task.parallel(tasks) do
+    -- Wait for every task to settle; errors are captured by task.parallel.
+  end
+end
+
+local function generatePromptToken()
+  local bytes = crypto.randomBytes(9)
+  return (crypto.base64Encode(bytes):gsub("%+", "-"):gsub("/", "_"):gsub("=+$", ""))
+end
+
+local function rememberResolvedToken(token, status)
+  if resolvedPromptTokens[token] ~= nil then
+    for i = 1, #resolvedTokenOrder do
+      if resolvedTokenOrder[i] == token then
+        table.remove(resolvedTokenOrder, i)
+        break
+      end
+    end
+  end
+  resolvedPromptTokens[token] = tostring(status or "decided")
+  resolvedTokenOrder[#resolvedTokenOrder + 1] = token
+  while #resolvedTokenOrder > RESOLVED_TOKEN_LIMIT do
+    local oldest = table.remove(resolvedTokenOrder, 1)
+    if oldest ~= nil then
+      resolvedPromptTokens[oldest] = nil
+    end
+  end
+end
+
+local function extractTopicId(msg, fallback)
+  if fallback == nil then
+    fallback = 0
+  end
+  if not api.isPlainObject(msg) then
+    return nil
+  end
+  local raw = msg.message_thread_id
+  if api.isNull(raw) then
+    return fallback
+  end
+  if not api.isSafeInteger(raw) or raw < 0 then
+    return nil
+  end
+  return math.tointeger(raw) or raw
+end
+
+local function observedTopicName(msg)
+  if api.isPlainObject(msg.forum_topic_created) and not api.isNull(msg.forum_topic_created.name) then
+    return true, msg.forum_topic_created.name
+  end
+  if api.isPlainObject(msg.forum_topic_edited) and not api.isNull(msg.forum_topic_edited.name) then
+    return true, msg.forum_topic_edited.name
+  end
+  return false, nil
+end
+
+local function resolveTopicName(msg, chatId, topicId)
+  if not topicId or topicId <= 0 then
+    return ""
+  end
+  local key = api.intToString(chatId) .. ":" .. api.intToString(topicId)
+  local observed, obsVal = observedTopicName(msg)
+  if observed then
+    local clean = api.sanitizeDisplayName(obsVal)
+    if clean == "" then
+      topicNameCache[key] = nil
+      pcall(function()
+        kv.delete(KV_TOPIC_PREFIX .. key)
+      end)
+      return ""
+    end
+    topicNameCache[key] = clean
+    pcall(function()
+      kv.set(KV_TOPIC_PREFIX .. key, clean)
+    end)
+    return clean
+  end
+
+  if topicNameCache[key] ~= nil then
+    return topicNameCache[key]
+  end
+
+  local kvOk, saved = pcall(function()
+    return kv.get(KV_TOPIC_PREFIX .. key)
+  end)
+  if kvOk and type(saved) == "string" and #saved > 0 then
+    local clean = api.sanitizeDisplayName(saved)
+    if clean ~= "" then
+      topicNameCache[key] = clean
+      return clean
+    end
+  end
+
+  -- Fallback: forum replies often carry reply_to_message.forum_topic_created.name.
+  local reply = msg.reply_to_message
+  if
+    api.isPlainObject(reply)
+    and api.isPlainObject(reply.forum_topic_created)
+    and type(reply.forum_topic_created.name) == "string"
+    and api.isPlainObject(reply.chat)
+    and reply.chat.id == chatId
+    and (reply.message_id == topicId or reply.message_thread_id == topicId)
+  then
+    local clean = api.sanitizeDisplayName(reply.forum_topic_created.name)
+    if clean ~= "" then
+      topicNameCache[key] = clean
+      pcall(function()
+        kv.set(KV_TOPIC_PREFIX .. key, clean)
+      end)
+      return clean
+    end
+  end
+
+  return ""
+end
+
+local function displayNameForUser(user)
+  if not api.isPlainObject(user) then
+    return ""
+  end
+  local parts = {}
+  local first = api.sanitizeDisplayName(user.first_name)
+  if first ~= "" then
+    parts[#parts + 1] = first
+  end
+  local last = api.sanitizeDisplayName(user.last_name)
+  if last ~= "" then
+    parts[#parts + 1] = last
+  end
+  if #parts > 0 then
+    return table.concat(parts, " ")
+  end
+  local uname = api.sanitizeDisplayName(user.username)
+  if uname ~= "" then
+    return uname
+  end
+  return (not api.isNull(user.id)) and api.intToString(user.id) or ""
+end
+
+local function displayNameForChat(chat, topicName)
+  if not api.isPlainObject(chat) then
+    return ""
+  end
+  if chat.type == "private" then
+    return displayNameForUser(chat)
+  end
+  local base = api.sanitizeDisplayName(chat.title)
+  if base == "" then
+    base = (not api.isNull(chat.id)) and api.intToString(chat.id) or ""
+  end
+  local cleanTopic = api.sanitizeDisplayName(topicName)
+  return cleanTopic ~= "" and (base .. " / " .. cleanTopic) or base
+end
+
+local function extractSender(msg, fallbackChatId)
+  if api.isPlainObject(msg.from) and api.isSafeInteger(msg.from.id) then
+    local isBot = msg.from.is_bot
+    local senderType = isBot == true and "agent" or (isBot == false and "human" or "unknown")
+    local senderHandle = type(msg.from.username) == "string" and msg.from.username or ""
+    return {
+      senderId = api.intToString(msg.from.id),
+      senderHandle = senderHandle,
+      senderName = displayNameForUser(msg.from),
+      senderType = senderType,
+    }
+  end
+  if api.isPlainObject(msg.sender_chat) and api.isSafeInteger(msg.sender_chat.id) then
+    local senderHandle = type(msg.sender_chat.username) == "string" and msg.sender_chat.username or ""
+    local title = api.sanitizeDisplayName(msg.sender_chat.title)
+    local name = title
+    if name == "" then
+      name = api.sanitizeDisplayName(senderHandle)
+    end
+    if name == "" then
+      name = api.intToString(msg.sender_chat.id)
+    end
+    return {
+      senderId = api.intToString(msg.sender_chat.id),
+      senderHandle = senderHandle,
+      senderName = name,
+      senderType = "unknown",
+    }
+  end
+  return {
+    senderId = (not api.isNull(fallbackChatId)) and api.intToString(fallbackChatId) or "",
+    senderHandle = "",
+    senderName = "",
+    senderType = "unknown",
+  }
+end
+
+local function cacheSenderHandle(msg)
+  if
+    not api.isPlainObject(msg.from)
+    or not api.isSafeInteger(msg.from.id)
+    or msg.from.id <= 0
+    or type(msg.from.username) ~= "string"
+  then
+    return
+  end
+  local handle = api.trim(msg.from.username):gsub("^@+", ""):lower()
+  if handle == "" then
+    return
+  end
+  local uid = api.intToString(msg.from.id)
+  if handleCache[handle] == uid then
+    return
+  end
+  handleCache[handle] = uid
+  pcall(function()
+    kv.set(KV_HANDLE_PREFIX .. handle, uid)
+  end)
+end
+
+-- Extract a Telegram message entity slice indexed in UTF-16 code units,
+-- rejecting slices that cut through a UTF-16 surrogate pair or invalid UTF-8.
+local function extractUtf16EntityText(text, entity)
+  if type(text) ~= "string" or not api.isPlainObject(entity) then
+    return nil
+  end
+  local offset = entity.offset
+  local length = entity.length
+  if not api.isInteger(offset) or offset < 0 or not api.isInteger(length) or length <= 0 then
+    return nil
+  end
+  if not utf8.len(text) then
+    return nil
+  end
+  local targetEnd = offset + length
+  local utf16Pos = 0
+  local startByte = nil
+  local endByte = nil
+
+  for bytePos, cp in utf8.codes(text) do
+    -- Reject surrogate code points (strict UTF-16-LE parity).
+    if cp >= 0xD800 and cp <= 0xDFFF then
+      return nil
+    end
+    local units = cp > 0xFFFF and 2 or 1
+    if startByte == nil then
+      if utf16Pos == offset then
+        startByte = bytePos
+      elseif utf16Pos < offset and utf16Pos + units > offset then
+        return nil
+      end
+    end
+    utf16Pos = utf16Pos + units
+    if startByte ~= nil and endByte == nil then
+      if utf16Pos == targetEnd then
+        local charBytes = cp < 0x80 and 1 or (cp < 0x800 and 2 or (cp < 0x10000 and 3 or 4))
+        endByte = bytePos + charBytes - 1
+        break
+      elseif utf16Pos > targetEnd then
+        return nil
+      end
+    end
+  end
+
+  if startByte == nil or endByte == nil then
+    return nil
+  end
+  return text:sub(startByte, endByte)
+end
+
+local function explicitlyMentionsBot(text, entities, bot)
+  if not bot or not api.isArray(entities) or #entities == 0 then
+    return false
+  end
+  local botIdStr = tostring(bot.id)
+  local botUserLower = tostring(bot.username or ""):lower()
+
+  for i = 1, #entities do
+    local ent = entities[i]
+    if api.isPlainObject(ent) then
+      if ent.type == "text_mention" then
+        if api.isPlainObject(ent.user) and api.isSafeInteger(ent.user.id) and api.intToString(ent.user.id) == botIdStr then
+          return true
+        end
+      elseif ent.type == "mention" or ent.type == "bot_command" then
+        local entityText = extractUtf16EntityText(text, ent)
+        if entityText ~= nil then
+          if ent.type == "mention" then
+            if #botUserLower > 0 and entityText:lower() == "@" .. botUserLower then
+              return true
+            end
+          else
+            -- bot_command: e.g. /start@mybot
+            local atIdx = nil
+            for j = #entityText, 1, -1 do
+              if entityText:byte(j) == 64 then
+                atIdx = j
+                break
+              end
+            end
+            if atIdx and #botUserLower > 0 and entityText:sub(atIdx + 1):lower() == botUserLower then
+              return true
+            end
+          end
+        end
+      end
+    end
+  end
+  return false
+end
+
+local function selectLargestPhoto(photos)
+  if not api.isArray(photos) then
+    return nil
+  end
+  local best = nil
+  local bestSize = -2
+  local bestArea = -2
+
+  for i = 1, #photos do
+    local item = photos[i]
+    if api.isPlainObject(item) then
+      local sizeScore = (api.isInteger(item.file_size) and item.file_size >= 0) and item.file_size or -1
+      local areaScore = (api.isInteger(item.width) and item.width >= 0 and api.isInteger(item.height) and item.height >= 0)
+        and (item.width * item.height)
+        or -1
+      if sizeScore > bestSize or (sizeScore == bestSize and areaScore > bestArea) then
+        best = item
+        bestSize = sizeScore
+        bestArea = areaScore
+      end
+    end
+  end
+  return best
+end
+
+local function sourceFromFile(value, kind, fallbackName, defaultContentType)
+  if not api.isPlainObject(value) then
+    return nil
+  end
+  local fileId = value.file_id
+  if type(fileId) ~= "string" or #fileId == 0 then
+    return nil
+  end
+  local filename = (type(value.file_name) == "string" and #value.file_name > 0) and value.file_name or fallbackName
+  local contentType = (type(value.mime_type) == "string" and #value.mime_type > 0) and value.mime_type or defaultContentType
+  return {
+    fileId = fileId,
+    kind = kind,
+    filename = filename,
+    contentType = contentType or "",
+  }
+end
+
+local function collectRichMedia(blocks, sources, messageLabel, depth, budget)
+  if depth > MAX_RICH_DEPTH or not api.isArray(blocks) then
+    return
+  end
+  for i = 1, #blocks do
+    if budget.remaining <= 0 then
+      return
+    end
+    local block = blocks[i]
+    if api.isPlainObject(block) then
+      budget.remaining = budget.remaining - 1
+
+      local blockType = block.type
+      if blockType == "photo" then
+        local selected = selectLargestPhoto(block.photo)
+        if selected then
+          local src = sourceFromFile(selected, "photo", "photo-" .. messageLabel .. ".jpg", "image/jpeg")
+          if src then
+            sources[#sources + 1] = src
+          end
+        end
+      else
+        local spec = type(blockType) == "string" and RICH_MEDIA_SPECS[blockType] or nil
+        if spec then
+          local mediaObj = block[blockType]
+          local src = sourceFromFile(
+            mediaObj,
+            blockType,
+            blockType .. "-" .. messageLabel .. "." .. spec[1],
+            spec[2]
+          )
+          if src then
+            sources[#sources + 1] = src
+          end
+        end
+      end
+
+      local nested = {}
+      if api.isArray(block.blocks) then
+        for j = 1, #block.blocks do
+          nested[#nested + 1] = block.blocks[j]
+        end
+      end
+      if api.isArray(block.items) then
+        for j = 1, #block.items do
+          if budget.remaining <= 0 then
+            break
+          end
+          local item = block.items[j]
+          if api.isPlainObject(item) then
+            budget.remaining = budget.remaining - 1
+            if api.isArray(item.blocks) then
+              for k = 1, #item.blocks do
+                nested[#nested + 1] = item.blocks[k]
+              end
+            end
+          end
+        end
+      end
+      if #nested > 0 then
+        collectRichMedia(nested, sources, messageLabel, depth + 1, budget)
+      end
+    end
+  end
+end
+
+local MEDIA_FIELDS = {
+  { "video", "video", "mp4", "video/mp4" },
+  { "animation", "animation", "mp4", "video/mp4" },
+  { "audio", "audio", "mp3", "audio/mpeg" },
+  { "voice", "voice", "ogg", "audio/ogg" },
+  { "video_note", "video_note", "mp4", "video/mp4" },
+  { "document", "document", "bin", "" },
+}
+
+local function collectAttachmentSources(msg)
+  local messageLabel = api.isSafeInteger(msg.message_id) and api.intToString(msg.message_id) or "message"
+  local sources = {}
+
+  local largestPhoto = selectLargestPhoto(msg.photo)
+  if largestPhoto then
+    local src = sourceFromFile(largestPhoto, "photo", "photo-" .. messageLabel .. ".jpg", "image/jpeg")
+    if src then
+      sources[#sources + 1] = src
+    end
+  end
+
+  local animation = api.isPlainObject(msg.animation) and msg.animation or nil
+  for i = 1, #MEDIA_FIELDS do
+    local entry = MEDIA_FIELDS[i]
+    local fieldName, kind, suffix, defaultMime = entry[1], entry[2], entry[3], entry[4]
+    local val = msg[fieldName]
+    if api.isPlainObject(val) then
+      -- Deduplicate Telegram GIFs that appear as both msg.animation and msg.document with the same file_id.
+      local isDupGif = fieldName == "document"
+        and animation ~= nil
+        and type(animation.file_id) == "string"
+        and animation.file_id == val.file_id
+      if not isDupGif then
+        local src = sourceFromFile(val, kind, kind .. "-" .. messageLabel .. "." .. suffix, defaultMime)
+        if src then
+          sources[#sources + 1] = src
+        end
+      end
+    end
+  end
+
+  if api.isPlainObject(msg.rich_message) and api.isArray(msg.rich_message.blocks) then
+    collectRichMedia(msg.rich_message.blocks, sources, messageLabel, 0, { remaining = MAX_RICH_BLOCKS })
+  end
+
+  return sources
+end
+
+local function materializeAttachments(sources)
+  local out = api.jsonArray({})
+  if #sources == 0 then
+    return out
+  end
+  for i = 1, #sources do
+    local item = sources[i]
+    if not attachments then
+      out[#out + 1] = {
+        filename = item.filename,
+        contentType = item.contentType or "",
+        status = "failed",
+        errorReason = "attachments permission not granted",
+      }
+    else
+      local ok, metaOrErr = pcall(function()
+        local fileInfo = client:call("getFile", { file_id = item.fileId }, { timeoutMs = api.FILE_TIMEOUT_MS })
+        if type(fileInfo.file_path) ~= "string" or #fileInfo.file_path == 0 then
+          error("Telegram getFile omitted file_path")
+        end
+        local dlOpts = {
+          url = client:fileUrl(fileInfo.file_path),
+          filename = item.filename,
+          timeoutMs = api.FILE_TIMEOUT_MS,
+        }
+        if item.contentType and #item.contentType > 0 then
+          dlOpts.contentType = item.contentType
+        end
+        return attachments.download(dlOpts)
+      end)
+      if ok then
+        local meta = metaOrErr
+        out[#out + 1] = {
+          attachmentId = meta.attachmentId,
+          filename = (type(meta.filename) == "string" and #meta.filename > 0) and meta.filename or item.filename,
+          contentType = (type(meta.contentType) == "string" and #meta.contentType > 0) and meta.contentType or (item.contentType or ""),
+          sizeBytes = meta.size,
+          sha256 = meta.sha256,
+        }
+      else
+        local reason = client and client:redact(api.errorMessage(metaOrErr)) or api.errorMessage(metaOrErr)
+        log.warn("telegram attachment download failed", {
+          fileId = item.fileId,
+          filename = item.filename,
+          error = reason,
+        })
+        out[#out + 1] = {
+          filename = item.filename,
+          contentType = item.contentType or "",
+          status = "failed",
+          errorReason = reason,
+        }
+      end
+    end
+  end
+  return out
+end
+
+local function filterPlainObjects(list)
+  local out = {}
+  if not api.isArray(list) then
+    return out
+  end
+  for i = 1, #list do
+    if api.isPlainObject(list[i]) then
+      out[#out + 1] = list[i]
+    end
+  end
+  return out
+end
+
+local function extractInboundContent(msg)
+  local body = nil
+  local entities = {}
+
+  if type(msg.text) == "string" and #msg.text > 0 then
+    body = msg.text
+    entities = filterPlainObjects(msg.entities)
+  elseif type(msg.caption) == "string" and #msg.caption > 0 then
+    body = msg.caption
+    entities = filterPlainObjects(msg.caption_entities)
+  end
+
+  local richMentionsAgent = false
+  if api.isPlainObject(msg.rich_message) then
+    local richView = markdown.renderRichMessage(msg.rich_message, {
+      botId = botIdentity and botIdentity.id or "",
+      botUsername = botIdentity and botIdentity.username or "",
+    })
+    richMentionsAgent = richView.mentionsAgent
+    if body == nil and #richView.body > 0 then
+      body = richView.body
+    end
+  end
+
+  local sources = collectAttachmentSources(msg)
+  local attachments = materializeAttachments(sources)
+
+  if body == nil then
+    if #attachments == 0 then
+      return nil
+    end
+    body = ""
+  end
+
+  return {
+    body = body,
+    entities = entities,
+    richMentionsAgent = richMentionsAgent,
+    attachments = attachments,
+  }
+end
+
+local function emitReplyBackfill(reply, ctx)
+  if not api.isPlainObject(reply) or not api.isPlainObject(reply.chat) or reply.chat.id ~= ctx.chatId then
+    return ""
+  end
+  local replyMsgId = reply.message_id
+  if not api.isSafeInteger(replyMsgId) or replyMsgId < 0 then
+    return ""
+  end
+  local replyTopicId = extractTopicId(reply, ctx.topicId)
+  if replyTopicId == nil or replyTopicId ~= ctx.topicId then
+    return ""
+  end
+
+  cacheSenderHandle(reply)
+
+  local content = extractInboundContent(reply)
+  if not content then
+    return api.intToString(replyMsgId)
+  end
+
+  local sender = extractSender(reply, ctx.chatId)
+  local replyDate = reply.date
+  local timestampMs = (api.isSafeInteger(replyDate) and replyDate >= 0) and (replyDate * 1000) or time.nowMs()
+
+  local ev = {
+    type = "message",
+    target = ctx.target,
+    conversationKey = ctx.convKey,
+    kind = ctx.kind,
+    displayName = ctx.displayName,
+    providerMsgId = api.intToString(replyMsgId),
+    senderId = sender.senderId,
+    senderHandle = sender.senderHandle,
+    senderName = sender.senderName,
+    senderType = sender.senderType,
+    body = content.body,
+    replyToId = "",
+    editOfId = "",
+    editVersion = 0,
+    mentionsAgent = false,
+    silent = true,
+    timestampMs = timestampMs,
+    attachments = content.attachments,
+  }
+  if ctx.parentConvKey and #ctx.parentConvKey > 0 then
+    ev.parentConversationKey = ctx.parentConvKey
+  end
+  emitFn(ev)
+  return api.intToString(replyMsgId)
+end
+
+local function handleMessageUpdate(msg, isEdit)
+  if not api.isPlainObject(msg) or not api.isPlainObject(msg.chat) or not emitFn then
+    return
+  end
+  if
+    api.isPlainObject(msg.from)
+    and botIdentity
+    and type(msg.from.id) == "number"
+    and api.intToString(msg.from.id) == tostring(botIdentity.id)
+  then
+    return
+  end
+
+  local chat = msg.chat
+  if not ALLOWED_CHAT_TYPES[chat.type] then
+    return
+  end
+
+  local chatId = chat.id
+  local messageId = msg.message_id
+  local tsSec = isEdit and ((not api.isNull(msg.edit_date)) and msg.edit_date or msg.date) or msg.date
+  local topicId = extractTopicId(msg, 0)
+  if
+    not api.isSafeInteger(chatId)
+    or chatId == 0
+    or not api.isSafeInteger(messageId)
+    or messageId < 0
+    or not api.isSafeInteger(tsSec)
+    or tsSec < 0
+    or topicId == nil
+  then
+    return
+  end
+
+  if topicId == 0 and api.isPlainObject(msg.forum_topic_created) and messageId > 0 then
+    topicId = math.tointeger(messageId) or messageId
+  end
+
+  -- Update topic name and username caches even on service messages without text/attachments.
+  local topicName = resolveTopicName(msg, chatId, topicId)
+  cacheSenderHandle(msg)
+
+  local content = extractInboundContent(msg)
+  if not content then
+    return
+  end
+
+  local effectiveTopicId = chat.type == "private" and 0 or topicId
+  local target = api.formatTarget(chat.type, chatId, effectiveTopicId)
+  local convKey = api.canonicalConversationKey(target)
+  local parentConvKey = api.parentConversationKeyFor(chat.type, chatId, effectiveTopicId)
+  local kind = chat.type == "private" and "dm" or (effectiveTopicId > 0 and "thread" or "group")
+  local displayName = displayNameForChat(chat, topicName)
+  local sender = extractSender(msg, chatId)
+
+  local explicitMention = content.richMentionsAgent or explicitlyMentionsBot(content.body, content.entities, botIdentity)
+  local replyToBot = api.isPlainObject(msg.reply_to_message)
+    and api.isPlainObject(msg.reply_to_message.from)
+    and botIdentity ~= nil
+    and type(msg.reply_to_message.from.id) == "number"
+    and api.intToString(msg.reply_to_message.from.id) == tostring(botIdentity.id)
+  local addressedToBot = explicitMention or replyToBot
+
+  local historical = startedAtSec > 0 and tsSec < startedAtSec
+  local silent = historical and (not addressedToBot)
+
+  local replyToId = ""
+  if api.isPlainObject(msg.reply_to_message) then
+    replyToId = emitReplyBackfill(msg.reply_to_message, {
+      chatId = chatId,
+      topicId = effectiveTopicId,
+      target = target,
+      convKey = convKey,
+      parentConvKey = parentConvKey,
+      kind = kind,
+      displayName = displayName,
+    })
+  end
+
+  local editVersion = 0
+  if isEdit then
+    local v = tonumber(msg.edit_date) or tonumber(tsSec) or 1
+    if v == 0 then
+      v = 1
+    end
+    editVersion = math.tointeger(v) or math.floor(v)
+  end
+
+  local ev = {
+    type = "message",
+    target = target,
+    conversationKey = convKey,
+    kind = kind,
+    displayName = displayName,
+    providerMsgId = api.intToString(messageId),
+    senderId = sender.senderId,
+    senderHandle = sender.senderHandle,
+    senderName = sender.senderName,
+    senderType = sender.senderType,
+    body = content.body,
+    replyToId = replyToId,
+    editOfId = isEdit and api.intToString(messageId) or "",
+    editVersion = editVersion,
+    mentionsAgent = addressedToBot,
+    silent = silent,
+    timestampMs = tsSec * 1000,
+    attachments = content.attachments,
+  }
+  if #parentConvKey > 0 then
+    ev.parentConversationKey = parentConvKey
+  end
+  emitFn(ev)
+end
+
+local function answerCallbackSafe(queryId, text, showAlert)
+  if not client or not queryId or #queryId == 0 then
+    return
+  end
+  local ok, err = pcall(function()
+    local payload = {
+      callback_query_id = queryId,
+      show_alert = showAlert == true,
+    }
+    if (not api.isNull(text)) and #tostring(text) > 0 then
+      payload.text = api.utf16Slice(tostring(text), 200)
+    end
+    client:call("answerCallbackQuery", payload, { timeoutMs = api.CALLBACK_TIMEOUT_MS })
+  end)
+  if not ok then
+    log.warn("telegram answerCallbackQuery failed", {
+      error = client and client:redact(api.errorMessage(err)) or api.errorMessage(err),
+    })
+  end
+end
+
+local function closePromptMessage(entry, statusLabel, timeoutMs)
+  timeoutMs = timeoutMs or api.CALLBACK_TIMEOUT_MS
+  if not client or not entry or not entry.chatId or not entry.messageId then
+    return
+  end
+  local htmlText = entry.baseHtml .. "\n\n<i>" .. markdown.escapeHtml(statusLabel) .. "</i>"
+  local plainText = entry.basePlain .. "\n\n" .. tostring(statusLabel)
+  local ok, err = pcall(function()
+    local htmlOk, htmlErr = pcall(function()
+      client:call("editMessageText", {
+        chat_id = entry.chatId,
+        message_id = entry.messageId,
+        reply_markup = { inline_keyboard = api.jsonArray({}) },
+        text = htmlText,
+        parse_mode = "HTML",
+      }, { timeoutMs = timeoutMs })
+    end)
+    if htmlOk then
+      return
+    end
+    if not markdown.isTelegramParseError(htmlErr) then
+      error(htmlErr)
+    end
+    client:call("editMessageText", {
+      chat_id = entry.chatId,
+      message_id = entry.messageId,
+      reply_markup = { inline_keyboard = api.jsonArray({}) },
+      text = plainText,
+    }, { timeoutMs = timeoutMs })
+  end)
+  if not ok then
+    log.warn("telegram editMessageText cleanup failed", {
+      promptId = entry.promptId,
+      error = client and client:redact(api.errorMessage(err)) or api.errorMessage(err),
+    })
+  end
+end
+
+local function clearPromptEntry(token)
+  local entry = activePrompts[token]
+  if not entry then
+    return nil
+  end
+  activePrompts[token] = nil
+  if promptTokensById[entry.promptId] == token then
+    promptTokensById[entry.promptId] = nil
+  end
+  if entry.timeoutTimer then
+    pcall(function()
+      entry.timeoutTimer:cancel()
+    end)
+    entry.timeoutTimer = nil
+  end
+  return entry
+end
+
+local function handleCallbackQuery(query)
+  if not api.isPlainObject(query) or not emitFn then
+    return
+  end
+  local queryId = (type(query.id) == "string" and #query.id > 0) and query.id or ""
+  if queryId == "" then
+    return
+  end
+
+  local data = type(query.data) == "string" and query.data or ""
+  if data:sub(1, 4) ~= "bcn:" then
+    return
+  end
+  local secondColon = data:find(":", 5, true)
+  if not secondColon then
+    answerCallbackSafe(queryId, "Unknown action", false)
+    return
+  end
+  local token = data:sub(5, secondColon - 1)
+  local actionKey = data:sub(secondColon + 1)
+  if token == "" or actionKey == "" then
+    answerCallbackSafe(queryId, "Unknown action", false)
+    return
+  end
+
+  local entry = activePrompts[token]
+  if not entry then
+    local replyText = resolvedPromptTokens[token] ~= nil and "Already decided" or "This prompt has expired."
+    answerCallbackSafe(queryId, replyText, false)
+    return
+  end
+
+  local msg = query.message
+  local sender = query.from
+  if not api.isPlainObject(msg) or not api.isPlainObject(sender) then
+    answerCallbackSafe(queryId, "This prompt is no longer valid.", false)
+    return
+  end
+
+  -- Verify chat.id, topic_id, and message_id match the original prompt message.
+  local msgChatId = api.isPlainObject(msg.chat) and msg.chat.id or nil
+  local msgId = msg.message_id
+  local msgTopicId = extractTopicId(msg, 0)
+  local expectedTopicId = entry.topicId or 0
+  if
+    not api.isSafeInteger(msgChatId)
+    or api.intToString(msgChatId) ~= tostring(entry.chatId)
+    or not api.isSafeInteger(msgId)
+    or msgId <= 0
+    or msgTopicId == nil
+    or msgTopicId ~= expectedTopicId
+    or (entry.messageId ~= nil and msgId ~= entry.messageId)
+  then
+    answerCallbackSafe(queryId, "This prompt is no longer valid.", false)
+    return
+  end
+  entry.messageId = math.tointeger(msgId) or msgId
+
+  -- Fail-closed actor verification: reject when allowedActorId is set and responderId is empty or mismatched.
+  local responderId = api.isSafeInteger(sender.id) and api.intToString(sender.id) or ""
+  if entry.allowedActorId ~= "" and (responderId == "" or responderId ~= entry.allowedActorId) then
+    answerCallbackSafe(queryId, "Only the requester can respond to this prompt.", true)
+    return
+  end
+
+  local action = entry.actionByKey[actionKey]
+  if not action then
+    answerCallbackSafe(queryId, "Unknown action", false)
+    return
+  end
+
+  clearPromptEntry(token)
+  rememberResolvedToken(token, action.label)
+
+  emitFn({
+    type = "interaction_response",
+    promptId = entry.promptId,
+    actionId = action.id,
+    responderId = responderId,
+    target = entry.target,
+    timestampMs = time.nowMs(),
+  })
+
+  awaitAllSettled({
+    function()
+      answerCallbackSafe(queryId, action.label, false)
+    end,
+    function()
+      closePromptMessage(entry, action.label)
+    end,
+  })
+end
+
+local function stopTypingTarget(key)
+  local state = typingLoops[key]
+  if not state then
+    return
+  end
+  state.cancelled = true
+  if state.timer then
+    pcall(function()
+      state.timer:cancel()
+    end)
+    state.timer = nil
+  end
+  typingLoops[key] = nil
+end
+
+local function stopAllTyping()
+  local keys = {}
+  for key in pairs(typingLoops) do
+    keys[#keys + 1] = key
+  end
+  for i = 1, #keys do
+    stopTypingTarget(keys[i])
+  end
+end
+
+local function pollLoop()
+  local offset = nil
+  local kvOk, saved = pcall(function()
+    return kv.get(KV_OFFSET_KEY)
+  end)
+  if kvOk and type(saved) == "string" and api.trim(saved) ~= "" then
+    local parsed = tonumber(saved)
+    if api.isSafeInteger(parsed) and parsed >= 0 then
+      offset = math.tointeger(parsed) or parsed
+    end
+  end
+
+  local backoffMs = 1000
+  local hadPollError = false
+  local pollHttpTimeoutMs = (pollTimeoutSec + 10) * 1000
+
+  while (not stopping) and client do
+    local currentAbort = api.newAbortSignal()
+    pollAbort = currentAbort
+
+    local reqPayload = {
+      limit = 100,
+      timeout = pollTimeoutSec,
+      allowed_updates = api.jsonArray({ "message", "edited_message", "callback_query" }),
+    }
+    if offset ~= nil then
+      reqPayload.offset = offset
+    end
+
+    local ok, updatesOrErr = pcall(function()
+      return client:call("getUpdates", reqPayload, {
+        timeoutMs = pollHttpTimeoutMs,
+        signal = currentAbort,
+      })
+    end)
+    if pollAbort == currentAbort then
+      pollAbort = nil
+    end
+
+    if ok then
+      local updates = updatesOrErr
+      backoffMs = 1000
+      if hadPollError then
+        hadPollError = false
+        if emitFn and botIdentity and not stopping then
+          emitFn({
+            type = "connected",
+            identity = botIdentity,
+            timestampMs = time.nowMs(),
+          })
+        end
+      end
+
+      for i = 1, #updates do
+        if stopping then
+          break
+        end
+        local upd = updates[i]
+        local updateId = upd.update_id
+        if not api.isSafeInteger(updateId) or updateId < 0 then
+          log.warn("telegram update filtered: invalid update_id")
+        else
+          local hOk, hErr = pcall(function()
+            if api.isPlainObject(upd.message) then
+              handleMessageUpdate(upd.message, false)
+            elseif api.isPlainObject(upd.edited_message) then
+              handleMessageUpdate(upd.edited_message, true)
+            elseif api.isPlainObject(upd.callback_query) then
+              handleCallbackQuery(upd.callback_query)
+            end
+          end)
+          if not hOk then
+            log.warn("telegram update handler error", {
+              updateId = updateId,
+              error = client and client:redact(api.errorMessage(hErr)) or api.errorMessage(hErr),
+            })
+          end
+
+          local nextOffset = (math.tointeger(updateId) or updateId) + 1
+          if offset == nil or nextOffset > offset then
+            offset = nextOffset
+          end
+          pcall(function()
+            kv.set(KV_OFFSET_KEY, api.intToString(offset))
+          end)
+        end
+      end
+    else
+      local err = updatesOrErr
+      if stopping or (api.isTransportError(err) and err.aborted) then
+        break
+      end
+      hadPollError = true
+      local retryMs = (api.isApiError(err) and err.retryAfter ~= nil and err.retryAfter > 0)
+        and (err.retryAfter * 1000)
+        or backoffMs
+      backoffMs = math.min(backoffMs * 2, MAX_BACKOFF_MS)
+      local safeErr = client and client:redact(api.errorMessage(err)) or api.errorMessage(err)
+      log.warn("telegram getUpdates error, retrying", {
+        error = safeErr,
+        retryMs = retryMs,
+      })
+      if emitFn then
+        emitFn({
+          type = "error",
+          error = safeErr,
+          timestampMs = time.nowMs(),
+        })
+      end
+      interruptibleSleep(retryMs)
+    end
+  end
+end
+
+local function validateBotIdentity(me)
+  if not api.isPlainObject(me) then
+    error("telegram: getMe returned an invalid bot identity")
+  end
+  local id = me.id
+  local isBot = me.is_bot
+  local firstName = me.first_name
+  local username = me.username
+  if
+    not api.isSafeInteger(id)
+    or id <= 0
+    or isBot ~= true
+    or type(firstName) ~= "string"
+    or #firstName == 0
+    or ((not api.isNull(username)) and (type(username) ~= "string" or #username == 0))
+  then
+    error("telegram: getMe returned an invalid bot identity")
+  end
+  local cleanUsername = type(username) == "string" and username or ""
+  return {
+    id = api.intToString(id),
+    name = #cleanUsername > 0 and (cleanUsername .. "(" .. firstName .. ")") or firstName,
+    username = cleanUsername,
+  }
+end
+
+local function connect(_ctx, config, emit)
+  local cfg = type(config) == "table" and config or {}
+  local secretToken = secrets.get("token")
+  local token = api.trim((type(secretToken) == "string" and #secretToken > 0) and secretToken or cfg.token)
+  if token == "" then
+    error("telegram: token is required")
+  end
+  secrets.register(token)
+
+  local apiBase = (type(cfg.apiBase) == "string" and #cfg.apiBase > 0) and cfg.apiBase or "https://api.telegram.org"
+  pollTimeoutSec = DEFAULT_POLL_TIMEOUT_SEC
+  if not api.isNull(cfg.pollTimeoutSec) then
+    local reqTimeout = tonumber(cfg.pollTimeoutSec)
+    if api.isFiniteNumber(reqTimeout) and reqTimeout >= 1 and reqTimeout <= 50 then
+      pollTimeoutSec = math.floor(reqTimeout)
+    end
+  end
+
+  client = api.newClient(token, apiBase)
+  emitFn = emit
+  stopping = false
+  startedAtSec = math.floor(time.nowMs() / 1000)
+  topicNameCache = {}
+  handleCache = {}
+  activePrompts = {}
+  promptTokensById = {}
+  resolvedPromptTokens = {}
+  resolvedTokenOrder = {}
+  stopAllTyping()
+
+  local deadlineMs = timers.nowMs() + STARTUP_TIMEOUT_MS
+  local backoffMs = 1000
+  local me = nil
+
+  local ok, err = pcall(function()
+    while true do
+      if stopping then
+        error("telegram: disconnected during startup")
+      end
+      local remainingMs = deadlineMs - timers.nowMs()
+      if remainingMs <= 0 then
+        error("telegram: startup deadline expired")
+      end
+
+      local currentAbort = api.newAbortSignal()
+      connectAbort = currentAbort
+      local callOk, resOrErr = pcall(function()
+        return client:call("getMe", {}, {
+          timeoutMs = math.min(remainingMs, 30000),
+          signal = currentAbort,
+        })
+      end)
+      if connectAbort == currentAbort then
+        connectAbort = nil
+      end
+
+      if callOk then
+        me = resOrErr
+        break
+      end
+
+      if stopping or (api.isTransportError(resOrErr) and resOrErr.aborted) then
+        error("telegram: disconnected during startup")
+      end
+      local safeErr = client:redact(api.errorMessage(resOrErr))
+      local delayMs = (api.isApiError(resOrErr) and resOrErr.retryAfter ~= nil and resOrErr.retryAfter > 0)
+        and (resOrErr.retryAfter * 1000)
+        or backoffMs
+      backoffMs = math.min(backoffMs * 2, MAX_BACKOFF_MS)
+
+      if emitFn then
+        emitFn({
+          type = "error",
+          error = safeErr,
+          timestampMs = time.nowMs(),
+        })
+      end
+      if timers.nowMs() + delayMs >= deadlineMs then
+        error(safeErr)
+      end
+      log.warn("telegram getMe failed, retrying", { error = safeErr, retryMs = delayMs })
+      interruptibleSleep(delayMs)
+    end
+
+    botIdentity = validateBotIdentity(me)
+  end)
+
+  if not ok then
+    client = nil
+    emitFn = nil
+    botIdentity = nil
+    error(api.errorMessage(err))
+  end
+
+  emit({
+    type = "connected",
+    identity = botIdentity,
+    timestampMs = time.nowMs(),
+  })
+  task.fork(pollLoop)
+end
+
+local function send(request)
+  return outbound.sendOutbound(client, request, {
+    isStopping = function()
+      return stopping
+    end,
+  })
+end
+
+local function disconnect()
+  stopping = true
+  if connectAbort then
+    pcall(function()
+      connectAbort:abort()
+    end)
+    connectAbort = nil
+  end
+  if pollAbort then
+    pcall(function()
+      pollAbort:abort()
+    end)
+    pollAbort = nil
+  end
+  if activeSleepTimer then
+    pcall(function()
+      activeSleepTimer:cancel()
+    end)
+    activeSleepTimer = nil
+  end
+
+  stopAllTyping()
+
+  -- Clean up all active prompts by clearing their inline keyboards and appending status text.
+  local pendingEntries = {}
+  for _, entry in pairs(activePrompts) do
+    pendingEntries[#pendingEntries + 1] = entry
+  end
+  for i = 1, #pendingEntries do
+    local entry = pendingEntries[i]
+    clearPromptEntry(entry.token)
+    rememberResolvedToken(entry.token, "Channel disconnected")
+  end
+  activePrompts = {}
+  promptTokensById = {}
+
+  if client and #pendingEntries > 0 then
+    local fns = {}
+    for i = 1, #pendingEntries do
+      local entry = pendingEntries[i]
+      fns[i] = function()
+        closePromptMessage(entry, "Channel disconnected", DISCONNECT_EDIT_TIMEOUT_MS)
+      end
+    end
+    awaitAllSettled(fns)
+  end
+
+  if emitFn then
+    emitFn({
+      type = "disconnected",
+      timestampMs = time.nowMs(),
+    })
+  end
+  client = nil
+  emitFn = nil
+  botIdentity = nil
+end
+
+local function setTyping(target, active)
+  if api.isNull(target) or target == "" then
+    return
+  end
+  local ok, parsed, targetKey = pcall(function()
+    return api.parseTarget(target), api.canonicalConversationKey(target)
+  end)
+  if not ok then
+    return
+  end
+
+  if not active then
+    stopTypingTarget(targetKey)
+    return
+  end
+  if not client or stopping then
+    return
+  end
+  if typingLoops[targetKey] then
+    return
+  end
+
+  local state = { cancelled = false, timer = nil }
+  typingLoops[targetKey] = state
+
+  local function sendOnce()
+    if not client or stopping or state.cancelled then
+      return
+    end
+    local payload = {
+      chat_id = parsed.chatId,
+      action = "typing",
+    }
+    if parsed.topicId then
+      payload.message_thread_id = parsed.topicId
+    end
+    local sendOk, sendErr = pcall(function()
+      client:call("sendChatAction", payload, { timeoutMs = api.TYPING_TIMEOUT_MS })
+    end)
+    if not sendOk then
+      log.warn("telegram sendChatAction failed", {
+        target = tostring(target),
+        error = client and client:redact(api.errorMessage(sendErr)) or api.errorMessage(sendErr),
+      })
+    end
+  end
+
+  sendOnce()
+  if stopping or state.cancelled or not client then
+    if typingLoops[targetKey] == state then
+      typingLoops[targetKey] = nil
+    end
+    return
+  end
+
+  task.fork(function()
+    while (not stopping) and (not state.cancelled) and client do
+      local timer <close> = timers.create(TYPING_REFRESH_MS)
+      state.timer = timer
+      local waitOk = pcall(function()
+        timer:wait()
+      end)
+      if state.timer == timer then
+        state.timer = nil
+      end
+      if (not waitOk) or stopping or state.cancelled or not client then
+        break
+      end
+      sendOnce()
+    end
+    if typingLoops[targetKey] == state then
+      typingLoops[targetKey] = nil
+    end
+  end)
+end
+
+local function promptInteraction(prompt)
+  if not client then
+    error("telegram: not connected")
+  end
+  prompt = type(prompt) == "table" and prompt or {}
+  local promptId = api.trim(prompt.promptId)
+  if promptId == "" then
+    error("telegram: promptId is required")
+  end
+  if promptTokensById[promptId] ~= nil then
+    error("telegram: interaction prompt is already pending")
+  end
+
+  local parsed = api.parseTarget(prompt.target)
+  local token = generatePromptToken()
+  local actions = api.isArray(prompt.actions) and prompt.actions or {}
+  local actionByKey = {}
+  local buttons = {}
+
+  for i = 1, #actions do
+    local a = actions[i]
+    if type(a) == "table" then
+      local id = (not api.isNull(a.id)) and tostring(a.id) or ""
+      local label = (not api.isNull(a.label) and tostring(a.label) ~= "") and tostring(a.label) or id
+      if id ~= "" then
+        local actionKey = id
+        local callbackData = "bcn:" .. token .. ":" .. actionKey
+        if #callbackData > 64 then
+          actionKey = "a" .. tostring(i - 1)
+          callbackData = "bcn:" .. token .. ":" .. actionKey
+        end
+        actionByKey[actionKey] = { id = id, label = label }
+        buttons[#buttons + 1] = {
+          text = label,
+          callback_data = callbackData,
+        }
+      end
+    end
+  end
+
+  local inlineKeyboard = api.jsonArray({})
+  if #buttons > 0 then
+    if #buttons <= 3 then
+      inlineKeyboard[1] = api.jsonArray(buttons)
+    else
+      for i = 1, #buttons, 2 do
+        local row = api.jsonArray({})
+        row[1] = buttons[i]
+        if buttons[i + 1] then
+          row[2] = buttons[i + 1]
+        end
+        inlineKeyboard[#inlineKeyboard + 1] = row
+      end
+    end
+  end
+
+  local rawTitle = api.trim(prompt.title)
+  local rawBody = api.trim(prompt.body)
+  local clippedBody = api.utf16Len(rawBody) > 3400 and (api.utf16Slice(rawBody, 3399) .. "…") or rawBody
+  local plainParts = {}
+  if rawTitle ~= "" then
+    plainParts[#plainParts + 1] = rawTitle
+  end
+  if clippedBody ~= "" then
+    plainParts[#plainParts + 1] = clippedBody
+  end
+  local basePlain = #plainParts > 0 and table.concat(plainParts, "\n\n") or "Confirmation required"
+
+  local htmlParts = {}
+  if rawTitle ~= "" then
+    htmlParts[#htmlParts + 1] = "<b>" .. markdown.escapeHtml(rawTitle) .. "</b>"
+  end
+  if clippedBody ~= "" then
+    htmlParts[#htmlParts + 1] = markdown.markdownToTelegramHtml(clippedBody)
+  end
+  local baseHtml = #htmlParts > 0 and table.concat(htmlParts, "\n\n") or "<b>Confirmation required</b>"
+  if api.utf16Len(baseHtml) > 3800 then
+    baseHtml = markdown.escapeHtml(api.utf16Slice(basePlain, 3800))
+  end
+
+  local basePayload = {
+    chat_id = parsed.chatId,
+    reply_markup = { inline_keyboard = inlineKeyboard },
+  }
+  if parsed.topicId then
+    basePayload.message_thread_id = parsed.topicId
+  end
+  if (not api.isNull(prompt.replyToId)) and api.trim(prompt.replyToId) ~= "" then
+    local rOk, replyId = pcall(api.parsePositiveIntId, prompt.replyToId, "replyToId")
+    if rOk then
+      basePayload.reply_parameters = {
+        message_id = replyId,
+        allow_sending_without_reply = true,
+      }
+    end
+  end
+
+  local entry = {
+    token = token,
+    promptId = promptId,
+    allowedActorId = (not api.isNull(prompt.allowedActorId)) and api.trim(prompt.allowedActorId) or "",
+    target = tostring(prompt.target),
+    chatId = parsed.chatId,
+    topicId = parsed.topicId or 0,
+    messageId = nil,
+    basePlain = basePlain,
+    baseHtml = baseHtml,
+    actionByKey = actionByKey,
+    timeoutTimer = nil,
+  }
+
+  activePrompts[token] = entry
+  promptTokensById[promptId] = token
+
+  local sendOk, sendErr = pcall(function()
+    local htmlPayload = {}
+    for k, v in pairs(basePayload) do
+      htmlPayload[k] = v
+    end
+    htmlPayload.text = baseHtml
+    htmlPayload.parse_mode = "HTML"
+
+    local res
+    local hOk, hRes = pcall(function()
+      return client:call("sendMessage", htmlPayload)
+    end)
+    if hOk then
+      res = hRes
+    else
+      if not markdown.isTelegramParseError(hRes) then
+        error(hRes)
+      end
+      local plainPayload = {}
+      for k, v in pairs(basePayload) do
+        plainPayload[k] = v
+      end
+      plainPayload.text = basePlain
+      res = client:call("sendMessage", plainPayload)
+    end
+
+    local messageId = (type(res) == "table" and api.isSafeInteger(res.message_id) and res.message_id > 0)
+      and (math.tointeger(res.message_id) or res.message_id)
+      or nil
+    if messageId == nil then
+      error("telegram: interaction prompt has no valid message_id")
+    end
+    if entry.messageId ~= nil and entry.messageId ~= messageId then
+      error("telegram: interaction prompt message correlation mismatch")
+    end
+    entry.messageId = messageId
+  end)
+
+  if not sendOk then
+    clearPromptEntry(token)
+    error(client:redact(api.errorMessage(sendErr)))
+  end
+
+  -- If already resolved or cancelled while sendMessage was in flight, do not arm timeout timer.
+  if activePrompts[token] ~= entry then
+    return
+  end
+
+  local timeoutMs = (not api.isNull(prompt.timeoutMs)) and tonumber(prompt.timeoutMs) or nil
+  if api.isFiniteNumber(timeoutMs) and timeoutMs > 0 then
+    entry.timeoutTimer = task.timeout(api.clampDelayMs(timeoutMs), function()
+      if activePrompts[token] ~= entry then
+        return
+      end
+      clearPromptEntry(token)
+      rememberResolvedToken(token, "Timed out")
+      closePromptMessage(entry, "Timed out")
+    end)
+  end
+end
+
+local function cancelInteraction(promptId, reason)
+  local id = api.trim(promptId)
+  if id == "" then
+    return
+  end
+  local token = promptTokensById[id]
+  if not token then
+    return
+  end
+  local entry = clearPromptEntry(token)
+  if not entry then
+    return
+  end
+  local label = (not api.isNull(reason) and tostring(reason) ~= "") and ("Cancelled: " .. tostring(reason)) or "Cancelled"
+  rememberResolvedToken(token, label)
+  closePromptMessage(entry, label)
+end
+
+local function resolveDM(query, contact)
+  if api.isPlainObject(contact) and (not api.isNull(contact.senderId)) then
+    local sid = api.trim(contact.senderId)
+    if sid:match("^[1-9]%d*$") then
+      return "dm:" .. sid
+    end
+  end
+
+  local raw = api.trim(query)
+  local stripped = raw
+  if stripped:sub(1, 3):lower() == "dm:" then
+    stripped = api.trim(stripped:sub(4))
+  end
+  if stripped:match("^%-?%d+$") and stripped ~= "0" then
+    return "dm:" .. stripped
+  end
+
+  local candidateHandles = {}
+  local seen = {}
+  if api.isPlainObject(contact) and type(contact.senderHandle) == "string" then
+    local h = api.trim(contact.senderHandle):gsub("^@+", ""):lower()
+    if h ~= "" and not seen[h] then
+      seen[h] = true
+      candidateHandles[#candidateHandles + 1] = h
+    end
+  end
+  if stripped ~= "" then
+    local h = stripped:gsub("^@+", ""):lower()
+    if h ~= "" and not seen[h] then
+      seen[h] = true
+      candidateHandles[#candidateHandles + 1] = h
+    end
+  end
+
+  if #candidateHandles == 0 then
+    error("telegram: empty DM query")
+  end
+
+  for i = 1, #candidateHandles do
+    local handle = candidateHandles[i]
+    if handleCache[handle] ~= nil then
+      return "dm:" .. handleCache[handle]
+    end
+    local cached = kv.get(KV_HANDLE_PREFIX .. handle)
+    if type(cached) == "string" and api.trim(cached) ~= "" then
+      local val = api.trim(cached)
+      handleCache[handle] = val
+      return "dm:" .. val
+    end
+  end
+
+  error("telegram: unknown DM handle @" .. candidateHandles[1] .. " (user must interact with bot first)")
+end
+
+local function conversationKey(target)
+  return api.canonicalConversationKey(target)
+end
+
+return {
+  connect = connect,
+  send = send,
+  disconnect = disconnect,
+  setTyping = setTyping,
+  promptInteraction = promptInteraction,
+  cancelInteraction = cancelInteraction,
+  resolveDM = resolveDM,
+  conversationKey = conversationKey,
+}
