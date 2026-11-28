@@ -1,0 +1,47 @@
+id = "channel-telegram"
+name = "Telegram"
+description = "Official Telegram Bot API channel plugin for Bazaar Compute Node"
+kind = "channel"
+version = "0.4.0-rc.1"
+api_version = 1
+min_host_version = "0.4.0-rc.1"
+license = "Apache-2.0"
+main = "index.lua"
+capabilities = [
+  "typing",
+  "interactive_prompt",
+  "dm_resolve",
+  "conversation_key",
+]
+
+[permissions]
+network = ["api.telegram.org"]
+attachments = true
+env = true
+
+[config_schema]
+type = "object"
+additional_properties = false
+
+[config_schema.properties.token]
+type = "string"
+title = "Bot Token"
+description = "Telegram Bot API token obtained from @BotFather"
+write_only = true
+
+[config_schema.properties.tokenEnv]
+type = "string"
+title = "Bot Token Env Var"
+description = "Optional environment variable name containing the Telegram Bot API token"
+
+[config_schema.properties.apiBase]
+type = "string"
+title = "API Base URL"
+description = "Optional Telegram Bot API base URL override"
+default = "https://api.telegram.org"
+
+[config_schema.properties.pollTimeoutSec]
+type = "integer"
+title = "Poll Timeout (seconds)"
+description = "Long polling timeout per getUpdates request (1-50)"
+default = 50

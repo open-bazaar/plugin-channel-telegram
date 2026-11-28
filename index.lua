@@ -1638,10 +1638,21 @@ end
 
 local function resolveDM(query, contact)
   if api.isPlainObject(contact) then
-    -- 0.3 parity (channel.py:391-409): bot-to-bot DM initiation sends via @username when senderType == "agent".
+    -- 0.3 parity (channel.py:391-409): bot-to-bot DM initiation sends via @username when senderType == "agent",
+    -- while preserving the numeric senderId mapping so conversationKey stays canonical (numeric chatId).
     if type(contact.senderType) == "string" and contact.senderType:lower() == "agent" then
       local handle = type(contact.senderHandle) == "string" and api.trim(contact.senderHandle):gsub("^@+", "") or ""
       if handle ~= "" then
+        if not api.isNull(contact.senderId) then
+          local sid = api.trim(contact.senderId)
+          if sid:match("^[1-9]%d*$") then
+            local lowerHandle = handle:lower()
+            handleCache[lowerHandle] = sid
+            pcall(function()
+              kv.set(KV_HANDLE_PREFIX .. lowerHandle, sid)
+            end)
+          end
+        end
         return "dm:@" .. handle
       end
     end
@@ -1702,6 +1713,28 @@ end
 
 local function conversationKey(target)
   local botId = botIdentity and botIdentity.id or ""
+  local ok, parsed = pcall(api.parseTarget, target)
+  if ok and parsed and parsed.kind == "dm" and type(parsed.chatId) == "string" and parsed.chatId:sub(1, 1) == "@" then
+    local handle = parsed.chatId:sub(2):lower()
+    if handle ~= "" then
+      local sid = handleCache[handle]
+      if not sid then
+        local kvOk, cached = pcall(function()
+          return kv.get(KV_HANDLE_PREFIX .. handle)
+        end)
+        if kvOk and type(cached) == "string" and api.trim(cached) ~= "" then
+          sid = api.trim(cached)
+          handleCache[handle] = sid
+        end
+      end
+      if sid and sid:match("^[1-9]%d*$") then
+        local numericTarget = (parsed.topicId and parsed.topicId > 0)
+            and ("dm:" .. sid .. ":topic:" .. api.intToString(parsed.topicId))
+          or ("dm:" .. sid)
+        return api.canonicalConversationKey(numericTarget, botId)
+      end
+    end
+  end
   return api.canonicalConversationKey(target, botId)
 end
 
