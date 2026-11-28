@@ -446,16 +446,20 @@ func runLiveTelegramScenario(t *testing.T, bcnBin, testedToken, driverToken stri
 		asked = post(fmt.Sprintf("%s %s reply", mention, marker), chatID, 0)
 	}
 
+	t.Logf("posted opening (%s) msg_id=%d chat=%d topic=%d", opening, mapInt64(asked, "message_id"), chatID, topicID)
+
 	expectedTarget := fmt.Sprintf("group:%d", chatID)
 	if opening == "topic" {
 		expectedTarget = fmt.Sprintf("group:%d:topic:%d", chatID, topicID)
 	}
 	var reviewConv reviewConversation
+	var lastRevs []reviewConversation
 	revDeadline := time.Now().Add(liveWaitTimeout)
 	for time.Now().Before(revDeadline) {
 		revs, _ := activeNode.listPendingReviews(agentID)
+		lastRevs = revs
 		for _, r := range revs {
-			if r.Target == expectedTarget {
+			if r.ProviderTarget == expectedTarget || r.Target == expectedTarget {
 				reviewConv = r
 				break
 			}
@@ -466,7 +470,8 @@ func runLiveTelegramScenario(t *testing.T, bcnBin, testedToken, driverToken stri
 		time.Sleep(500 * time.Millisecond)
 	}
 	if reviewConv.ID == "" {
-		t.Fatalf("timed out waiting for pending review on target %s", expectedTarget)
+		evs, _ := activeNode.eventsSince(0)
+		t.Fatalf("timed out waiting for pending review on target %s (pending=%+v, events=%d)", expectedTarget, lastRevs, len(evs))
 	}
 	// If opening in a topic, approving the parent group should cascade; if opening in group, approving group cascades to topics too.
 	runBCN(t, bcnBin, homeDir, nil, "agent", "review", "approve", reviewConv.ID)
