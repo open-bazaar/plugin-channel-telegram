@@ -24,7 +24,7 @@ func TestOfflinePackageAndInspect(t *testing.T) {
 	zipPath := filepath.Join(tmp, "plugin.zip")
 	entries := packagePluginDir(t, "..", zipPath)
 
-	for _, name := range []string{"plugin.json", "index.lua", "api.lua", "markdown.lua", "outbound.lua", "LICENSE"} {
+	for _, name := range []string{"plugin.toml", "index.lua", "api.lua", "markdown.lua", "outbound.lua", "LICENSE"} {
 		if !slices.Contains(entries, name) {
 			t.Fatalf("packaged plugin.zip missing %q; entries=%v", name, entries)
 		}
