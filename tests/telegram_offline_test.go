@@ -326,7 +326,7 @@ func TestOfflineMockTelegramE2E(t *testing.T) {
 	tgZip := filepath.Join(tmp, "channel-telegram.zip")
 	harnessZip := filepath.Join(tmp, "harness-e2e-echo.zip")
 	packagePluginDir(t, "..", tgZip)
-	packagePluginDir(t, filepath.Join("fixtures", "harness"), harnessZip)
+	packageFixtureHarness(t, harnessZip)
 
 	installPluginZip(t, bcnBin, homeDir, tgZip)
 	installPluginZip(t, bcnBin, homeDir, harnessZip)
@@ -346,14 +346,14 @@ func TestOfflineMockTelegramE2E(t *testing.T) {
 	node := startBCNNode(t, bcnBin, homeDir, nil, filepath.Join(tmp, "node-1.log"))
 	defer func() {
 		if t.Failed() {
-			evs, _ := node.eventsSince(0)
+			evs, _ := node.EventsSince(0)
 			t.Logf("audit events (%d): %+v\nnode log:\n%s", len(evs), evs, node.LogText())
 		}
 		_ = node.Stop()
 	}()
 
 	// 1. Verify connected event with mock bot identity.
-	connected, err := node.waitEvent(20*time.Second, 0, func(ev auditEvent) bool {
+	connected, err := node.WaitEvent(20*time.Second, 0, func(ev auditEvent) bool {
 		return ev.Type == "channel.connected" && ev.PluginID == "channel-telegram"
 	})
 	if err != nil {
@@ -387,7 +387,7 @@ func TestOfflineMockTelegramE2E(t *testing.T) {
 	var pending []reviewConversation
 	deadline := time.Now().Add(15 * time.Second)
 	for time.Now().Before(deadline) {
-		pending, _ = node.listPendingReviews(agentID)
+		pending, _ = node.ListPendingReviews(agentID)
 		if len(pending) > 0 {
 			break
 		}
