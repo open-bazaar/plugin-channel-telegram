@@ -209,7 +209,7 @@ local function resolveTopicName(msg, chatId, topicId)
   return ""
 end
 
-local function displayNameForUser(user)
+local function fullNameForUser(user)
   if not api.isPlainObject(user) then
     return ""
   end
@@ -222,8 +222,16 @@ local function displayNameForUser(user)
   if last ~= "" then
     parts[#parts + 1] = last
   end
-  if #parts > 0 then
-    return table.concat(parts, " ")
+  return table.concat(parts, " ")
+end
+
+local function displayNameForUser(user)
+  if not api.isPlainObject(user) then
+    return ""
+  end
+  local full = fullNameForUser(user)
+  if full ~= "" then
+    return full
   end
   local uname = api.sanitizeDisplayName(user.username)
   if uname ~= "" then
@@ -251,28 +259,29 @@ local function extractSender(msg, fallbackChatId)
   if api.isPlainObject(msg.from) and api.isSafeInteger(msg.from.id) then
     local isBot = msg.from.is_bot
     local senderType = isBot == true and "agent" or (isBot == false and "human" or "unknown")
-    local senderHandle = type(msg.from.username) == "string" and msg.from.username or ""
+    local senderId = api.intToString(msg.from.id)
+    local rawUsername = type(msg.from.username) == "string" and api.trim(msg.from.username) or ""
+    -- 0.3 parity: fall back to numeric sender_id as handle and omit duplicate display name when absent.
+    local senderHandle = rawUsername ~= "" and rawUsername or senderId
+    local full = fullNameForUser(msg.from)
+    local senderName = (full ~= "" and full ~= senderHandle) and full or ""
     return {
-      senderId = api.intToString(msg.from.id),
+      senderId = senderId,
       senderHandle = senderHandle,
-      senderName = displayNameForUser(msg.from),
+      senderName = senderName,
       senderType = senderType,
     }
   end
   if api.isPlainObject(msg.sender_chat) and api.isSafeInteger(msg.sender_chat.id) then
-    local senderHandle = type(msg.sender_chat.username) == "string" and msg.sender_chat.username or ""
+    local senderId = api.intToString(msg.sender_chat.id)
+    local rawUsername = type(msg.sender_chat.username) == "string" and api.trim(msg.sender_chat.username) or ""
+    local senderHandle = rawUsername ~= "" and rawUsername or senderId
     local title = api.sanitizeDisplayName(msg.sender_chat.title)
-    local name = title
-    if name == "" then
-      name = api.sanitizeDisplayName(senderHandle)
-    end
-    if name == "" then
-      name = api.intToString(msg.sender_chat.id)
-    end
+    local senderName = (title ~= "" and title ~= senderHandle) and title or ""
     return {
-      senderId = api.intToString(msg.sender_chat.id),
+      senderId = senderId,
       senderHandle = senderHandle,
-      senderName = name,
+      senderName = senderName,
       senderType = "unknown",
     }
   end
@@ -645,7 +654,8 @@ local function extractInboundContent(msg)
       botUsername = botIdentity and botIdentity.username or "",
     })
     richMentionsAgent = richView.mentionsAgent
-    if body == nil and #richView.body > 0 then
+    -- 0.3 parity: preserve inbound rich_message even when rendered text is empty.
+    if body == nil then
       body = richView.body
     end
   end
@@ -714,6 +724,12 @@ local function emitReplyBackfill(reply, ctx)
   }
   if ctx.parentConvKey and #ctx.parentConvKey > 0 then
     ev.parentConversationKey = ctx.parentConvKey
+    if ctx.parentTarget and #ctx.parentTarget > 0 then
+      ev.parentTarget = ctx.parentTarget
+    end
+    if ctx.parentDisplayName and #ctx.parentDisplayName > 0 then
+      ev.parentDisplayName = ctx.parentDisplayName
+    end
   end
   emitFn(ev)
   return api.intToString(replyMsgId)
@@ -766,10 +782,14 @@ local function handleMessageUpdate(msg, isEdit)
     return
   end
 
-  local effectiveTopicId = chat.type == "private" and 0 or topicId
+  local botId = botIdentity and botIdentity.id or ""
+  -- 0.3 parity: preserve private-chat message_thread_id (Bot API 9.x private topics) as well as group topics.
+  local effectiveTopicId = topicId
   local target = api.formatTarget(chat.type, chatId, effectiveTopicId)
-  local convKey = api.canonicalConversationKey(target)
-  local parentConvKey = api.parentConversationKeyFor(chat.type, chatId, effectiveTopicId)
+  local convKey = api.canonicalConversationKey(target, botId)
+  local parentConvKey = api.parentConversationKeyFor(chat.type, chatId, effectiveTopicId, botId)
+  local parentTarget = #parentConvKey > 0 and api.formatTarget("group", chatId, 0) or ""
+  local parentDisplayName = #parentConvKey > 0 and displayNameForChat(chat, "") or ""
   local kind = chat.type == "private" and "dm" or (effectiveTopicId > 0 and "thread" or "group")
   local displayName = displayNameForChat(chat, topicName)
   local sender = extractSender(msg, chatId)
@@ -793,6 +813,8 @@ local function handleMessageUpdate(msg, isEdit)
       target = target,
       convKey = convKey,
       parentConvKey = parentConvKey,
+      parentTarget = parentTarget,
+      parentDisplayName = parentDisplayName,
       kind = kind,
       displayName = displayName,
     })
@@ -829,6 +851,12 @@ local function handleMessageUpdate(msg, isEdit)
   }
   if #parentConvKey > 0 then
     ev.parentConversationKey = parentConvKey
+    if #parentTarget > 0 then
+      ev.parentTarget = parentTarget
+    end
+    if #parentDisplayName > 0 then
+      ev.parentDisplayName = parentDisplayName
+    end
   end
   emitFn(ev)
 end
@@ -859,29 +887,30 @@ local function closePromptMessage(entry, statusLabel, timeoutMs)
   if not client or not entry or not entry.chatId or not entry.messageId then
     return
   end
-  local htmlText = entry.baseHtml .. "\n\n<i>" .. markdown.escapeHtml(statusLabel) .. "</i>"
-  local plainText = entry.basePlain .. "\n\n" .. tostring(statusLabel)
+  local updatedMarkdown = entry.baseMarkdown .. "\n\n" .. tostring(statusLabel)
   local ok, err = pcall(function()
-    local htmlOk, htmlErr = pcall(function()
+    local richOk, richErr = pcall(function()
       client:call("editMessageText", {
         chat_id = entry.chatId,
         message_id = entry.messageId,
         reply_markup = { inline_keyboard = api.jsonArray({}) },
-        text = htmlText,
-        parse_mode = "HTML",
+        rich_message = {
+          markdown = updatedMarkdown,
+          skip_entity_detection = true,
+        },
       }, { timeoutMs = timeoutMs })
     end)
-    if htmlOk then
+    if richOk then
       return
     end
-    if not markdown.isTelegramParseError(htmlErr) then
-      error(htmlErr)
+    if not outbound.isRichMarkdownRejection(richErr) then
+      error(richErr)
     end
     client:call("editMessageText", {
       chat_id = entry.chatId,
       message_id = entry.messageId,
       reply_markup = { inline_keyboard = api.jsonArray({}) },
-      text = plainText,
+      rich_message = outbound.plainRichMessage(updatedMarkdown),
     }, { timeoutMs = timeoutMs })
   end)
   if not ok then
@@ -968,16 +997,20 @@ local function handleCallbackQuery(query)
   end
   entry.messageId = math.tointeger(msgId) or msgId
 
-  -- Fail-closed actor verification: reject when allowedActorId is set and responderId is empty or mismatched.
+  -- Fail-closed actor verification: reject when allowedActorId is missing or mismatched.
   local responderId = api.isSafeInteger(sender.id) and api.intToString(sender.id) or ""
-  if entry.allowedActorId ~= "" and (responderId == "" or responderId ~= entry.allowedActorId) then
-    answerCallbackSafe(queryId, "Only the requester can respond to this prompt.", true)
+  if entry.allowedActorId == "" or responderId == "" or responderId ~= entry.allowedActorId then
+    task.fork(function()
+      answerCallbackSafe(queryId, "Only the requester can respond to this prompt.", true)
+    end)
     return
   end
 
   local action = entry.actionByKey[actionKey]
   if not action then
-    answerCallbackSafe(queryId, "Unknown action", false)
+    task.fork(function()
+      answerCallbackSafe(queryId, "Unknown action", false)
+    end)
     return
   end
 
@@ -993,14 +1026,17 @@ local function handleCallbackQuery(query)
     timestampMs = time.nowMs(),
   })
 
-  awaitAllSettled({
-    function()
-      answerCallbackSafe(queryId, action.label, false)
-    end,
-    function()
-      closePromptMessage(entry, action.label)
-    end,
-  })
+  -- 0.3 parity (approval.py:371-394): run callback ACK and card cleanup asynchronously so pollLoop never stalls.
+  task.fork(function()
+    awaitAllSettled({
+      function()
+        answerCallbackSafe(queryId, action.label, false)
+      end,
+      function()
+        closePromptMessage(entry, action.label)
+      end,
+    })
+  end)
 end
 
 local function stopTypingTarget(key)
@@ -1272,6 +1308,7 @@ end
 
 local function send(request)
   return outbound.sendOutbound(client, request, {
+    botId = botIdentity and botIdentity.id or "",
     isStopping = function()
       return stopping
     end,
@@ -1341,7 +1378,8 @@ local function setTyping(target, active)
     return
   end
   local ok, parsed, targetKey = pcall(function()
-    return api.parseTarget(target), api.canonicalConversationKey(target)
+    local botId = botIdentity and botIdentity.id or ""
+    return api.parseTarget(target), api.canonicalConversationKey(target, botId)
   end)
   if not ok then
     return
@@ -1426,6 +1464,10 @@ local function promptInteraction(prompt)
   end
 
   local parsed = api.parseTarget(prompt.target)
+  local currentBotId = botIdentity and botIdentity.id or ""
+  if parsed.botId and parsed.botId ~= "" and currentBotId ~= "" and parsed.botId ~= currentBotId then
+    error("telegram: approval route belongs to another bot")
+  end
   local token = generatePromptToken()
   local actions = api.isArray(prompt.actions) and prompt.actions or {}
   local actionByKey = {}
@@ -1470,27 +1512,15 @@ local function promptInteraction(prompt)
 
   local rawTitle = api.trim(prompt.title)
   local rawBody = api.trim(prompt.body)
-  local clippedBody = api.utf16Len(rawBody) > 3400 and (api.utf16Slice(rawBody, 3399) .. "…") or rawBody
-  local plainParts = {}
+  local clippedBody = #rawBody > 28000 and (rawBody:sub(1, 27990) .. "…") or rawBody
+  local mdParts = {}
   if rawTitle ~= "" then
-    plainParts[#plainParts + 1] = rawTitle
+    mdParts[#mdParts + 1] = "## " .. rawTitle
   end
   if clippedBody ~= "" then
-    plainParts[#plainParts + 1] = clippedBody
+    mdParts[#mdParts + 1] = clippedBody
   end
-  local basePlain = #plainParts > 0 and table.concat(plainParts, "\n\n") or "Confirmation required"
-
-  local htmlParts = {}
-  if rawTitle ~= "" then
-    htmlParts[#htmlParts + 1] = "<b>" .. markdown.escapeHtml(rawTitle) .. "</b>"
-  end
-  if clippedBody ~= "" then
-    htmlParts[#htmlParts + 1] = markdown.markdownToTelegramHtml(clippedBody)
-  end
-  local baseHtml = #htmlParts > 0 and table.concat(htmlParts, "\n\n") or "<b>Confirmation required</b>"
-  if api.utf16Len(baseHtml) > 3800 then
-    baseHtml = markdown.escapeHtml(api.utf16Slice(basePlain, 3800))
-  end
+  local baseMarkdown = #mdParts > 0 and table.concat(mdParts, "\n\n") or "## Confirmation required"
 
   local basePayload = {
     chat_id = parsed.chatId,
@@ -1517,8 +1547,7 @@ local function promptInteraction(prompt)
     chatId = parsed.chatId,
     topicId = parsed.topicId or 0,
     messageId = nil,
-    basePlain = basePlain,
-    baseHtml = baseHtml,
+    baseMarkdown = baseMarkdown,
     actionByKey = actionByKey,
     timeoutTimer = nil,
   }
@@ -1527,29 +1556,31 @@ local function promptInteraction(prompt)
   promptTokensById[promptId] = token
 
   local sendOk, sendErr = pcall(function()
-    local htmlPayload = {}
+    local richPayload = {}
     for k, v in pairs(basePayload) do
-      htmlPayload[k] = v
+      richPayload[k] = v
     end
-    htmlPayload.text = baseHtml
-    htmlPayload.parse_mode = "HTML"
+    richPayload.rich_message = {
+      markdown = baseMarkdown,
+      skip_entity_detection = true,
+    }
 
     local res
-    local hOk, hRes = pcall(function()
-      return client:call("sendMessage", htmlPayload)
+    local rOk, rRes = pcall(function()
+      return client:call("sendRichMessage", richPayload)
     end)
-    if hOk then
-      res = hRes
+    if rOk then
+      res = rRes
     else
-      if not markdown.isTelegramParseError(hRes) then
-        error(hRes)
+      if not outbound.isRichMarkdownRejection(rRes) then
+        error(rRes)
       end
       local plainPayload = {}
       for k, v in pairs(basePayload) do
         plainPayload[k] = v
       end
-      plainPayload.text = basePlain
-      res = client:call("sendMessage", plainPayload)
+      plainPayload.rich_message = outbound.plainRichMessage(baseMarkdown)
+      res = client:call("sendRichMessage", plainPayload)
     end
 
     local messageId = (type(res) == "table" and api.isSafeInteger(res.message_id) and res.message_id > 0)
@@ -1606,10 +1637,19 @@ local function cancelInteraction(promptId, reason)
 end
 
 local function resolveDM(query, contact)
-  if api.isPlainObject(contact) and (not api.isNull(contact.senderId)) then
-    local sid = api.trim(contact.senderId)
-    if sid:match("^[1-9]%d*$") then
-      return "dm:" .. sid
+  if api.isPlainObject(contact) then
+    -- 0.3 parity (channel.py:391-409): bot-to-bot DM initiation sends via @username when senderType == "agent".
+    if type(contact.senderType) == "string" and contact.senderType:lower() == "agent" then
+      local handle = type(contact.senderHandle) == "string" and api.trim(contact.senderHandle):gsub("^@+", "") or ""
+      if handle ~= "" then
+        return "dm:@" .. handle
+      end
+    end
+    if not api.isNull(contact.senderId) then
+      local sid = api.trim(contact.senderId)
+      if sid:match("^[1-9]%d*$") then
+        return "dm:" .. sid
+      end
     end
   end
 
@@ -1618,7 +1658,8 @@ local function resolveDM(query, contact)
   if stripped:sub(1, 3):lower() == "dm:" then
     stripped = api.trim(stripped:sub(4))
   end
-  if stripped:match("^%-?%d+$") and stripped ~= "0" then
+  -- Direct numeric DM queries must be positive user IDs (negative Telegram IDs are groups).
+  if stripped:match("^[1-9]%d*$") then
     return "dm:" .. stripped
   end
 
@@ -1660,7 +1701,8 @@ local function resolveDM(query, contact)
 end
 
 local function conversationKey(target)
-  return api.canonicalConversationKey(target)
+  local botId = botIdentity and botIdentity.id or ""
+  return api.canonicalConversationKey(target, botId)
 end
 
 return {

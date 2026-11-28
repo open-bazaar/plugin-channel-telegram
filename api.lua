@@ -576,8 +576,44 @@ function M.parseTarget(target)
   if raw == "" then
     error("telegram: empty target")
   end
+  -- 0.3 canonical provider_thread_id format: telegram:<botId>:<chatId>:<topicId>
+  if raw:sub(1, 9) == "telegram:" then
+    local botId, chatId, rawTopic = raw:match("^telegram:([^:]+):([^:]+):(%d+)$")
+    local validChat = chatId ~= nil and ((chatId:match("^%-?%d+$") ~= nil and chatId ~= "0") or (chatId:sub(1, 1) == "@" and #chatId >= 2))
+    if botId and botId ~= "" and validChat and rawTopic then
+      local topicNum = tonumber(rawTopic)
+      if topicNum and M.isSafeInteger(topicNum) and topicNum >= 0 then
+        if topicNum > 0 then
+          return {
+            kind = chatId:sub(1, 1) == "-" and "thread" or "dm",
+            chatId = chatId,
+            topicId = topicNum,
+            botId = botId,
+          }
+        end
+        return {
+          kind = chatId:sub(1, 1) == "-" and "group" or "dm",
+          chatId = chatId,
+          topicId = nil,
+          botId = botId,
+        }
+      end
+    end
+    error("telegram: invalid target: " .. raw)
+  end
   if raw:sub(1, 3) == "dm:" then
-    local id = M.trim(raw:sub(4))
+    local rest = M.trim(raw:sub(4))
+    local topicIdx = rest:find(":topic:", 1, true)
+    if topicIdx then
+      local id = M.trim(rest:sub(1, topicIdx - 1))
+      local rawTopic = M.trim(rest:sub(topicIdx + 7))
+      if id == "" or id == "0" then
+        error("telegram: invalid dm chat id in target: " .. raw)
+      end
+      local topicId = M.parsePositiveIntId(rawTopic, "topicId")
+      return { kind = "dm", chatId = id, topicId = topicId }
+    end
+    local id = rest
     if id == "" then
       error("telegram: empty dm chat id")
     end
@@ -621,6 +657,9 @@ end
 function M.formatTarget(chatType, chatId, topicId)
   local id = M.intToString(chatId)
   if chatType == "private" then
+    if M.isSafeInteger(topicId) and topicId > 0 then
+      return "dm:" .. id .. ":topic:" .. M.intToString(topicId)
+    end
     return "dm:" .. id
   end
   if M.isSafeInteger(topicId) and topicId > 0 then
@@ -629,16 +668,30 @@ function M.formatTarget(chatType, chatId, topicId)
   return "group:" .. id
 end
 
-function M.canonicalConversationKey(target)
+function M.canonicalConversationKey(target, botId)
   local parsed = M.parseTarget(target)
-  if parsed.topicId and M.isSafeInteger(parsed.topicId) and parsed.topicId > 0 then
-    return "tg:" .. parsed.chatId .. ":" .. M.intToString(parsed.topicId)
+  local bid = M.trim(botId)
+  if bid == "" and type(parsed.botId) == "string" then
+    bid = M.trim(parsed.botId)
+  end
+  local topicStr = (parsed.topicId and M.isSafeInteger(parsed.topicId) and parsed.topicId > 0)
+      and M.intToString(parsed.topicId)
+    or "0"
+  if bid ~= "" then
+    return "telegram:" .. bid .. ":" .. parsed.chatId .. ":" .. topicStr
+  end
+  if topicStr ~= "0" then
+    return "tg:" .. parsed.chatId .. ":" .. topicStr
   end
   return "tg:" .. parsed.chatId
 end
 
-function M.parentConversationKeyFor(chatType, chatId, topicId)
+function M.parentConversationKeyFor(chatType, chatId, topicId, botId)
   if (chatType == "group" or chatType == "supergroup") and M.isSafeInteger(topicId) and topicId > 0 then
+    local bid = M.trim(botId)
+    if bid ~= "" then
+      return "telegram:" .. bid .. ":" .. M.intToString(chatId) .. ":0"
+    end
     return "tg:" .. M.intToString(chatId)
   end
   return ""

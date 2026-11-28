@@ -16,9 +16,312 @@ local M = {}
 
 M.MAX_UPLOAD_BYTES = 50 * 1024 * 1024 -- 50 MiB Telegram Bot API limit
 M.MAX_PHOTO_BYTES = 10 * 1024 * 1024 -- 10 MiB Telegram sendPhoto limit
+M.MAX_RICH_MARKDOWN_BYTES = 32768 -- 32 KiB Bot API 10.1 sendRichMessage limit
+M.MAX_RICH_BLOCKS = 500
 M.MAX_SEND_ATTEMPTS = 3
 M.RETRY_MIN_MS = 250
 M.RETRY_MAX_MS = 4000
+
+local function splitLines(text)
+  local lines = {}
+  local pos = 1
+  local len = #text
+  while pos <= len do
+    local nl = text:find("\n", pos, true)
+    if not nl then
+      local line = text:sub(pos)
+      if line:sub(-1) == "\r" then
+        line = line:sub(1, -2)
+      end
+      lines[#lines + 1] = line
+      break
+    end
+    local line = text:sub(pos, nl - 1)
+    if line:sub(-1) == "\r" then
+      line = line:sub(1, -2)
+    end
+    lines[#lines + 1] = line
+    pos = nl + 1
+  end
+  return lines
+end
+
+local function matchFence(line)
+  local marker, rest = line:match("^%s*(`+)(.*)$")
+  if marker and #marker >= 3 then
+    return marker, rest
+  end
+  marker, rest = line:match("^%s*(~+)(.*)$")
+  if marker and #marker >= 3 then
+    return marker, rest
+  end
+  return nil, nil
+end
+
+local function isOnlyChar(str, ch)
+  if #str == 0 then
+    return false
+  end
+  for i = 1, #str do
+    if str:sub(i, i) ~= ch then
+      return false
+    end
+  end
+  return true
+end
+
+local function richBlockCount(md)
+  local count = 0
+  local fence = nil
+  for _, line in ipairs(splitLines(md)) do
+    local marker, rest = matchFence(line)
+    if fence ~= nil then
+      if marker ~= nil and marker:sub(1, 1) == fence:sub(1, 1) and #marker >= #fence and api.trim(rest) == "" then
+        fence = nil
+      end
+    elseif marker ~= nil then
+      fence = marker
+      count = count + 1
+    else
+      local stripped = api.trim(line)
+      if stripped ~= "" then
+        if line:match("^%s*[-*+]%s") or line:match("^%s*%d+[%.%)]%s") then
+          count = count + 3
+        elseif stripped:sub(1, 1) == ">" or stripped:sub(1, 1) == "|" then
+          count = count + 2
+        else
+          count = count + 1
+        end
+      end
+    end
+  end
+  return count
+end
+
+local function richFits(md)
+  return #md <= M.MAX_RICH_MARKDOWN_BYTES and richBlockCount(md) <= M.MAX_RICH_BLOCKS
+end
+
+local function utf8SeqLen(b)
+  if b < 0x80 then
+    return 1
+  elseif b >= 0xC2 and b <= 0xDF then
+    return 2
+  elseif b >= 0xE0 and b <= 0xEF then
+    return 3
+  elseif b >= 0xF0 and b <= 0xF4 then
+    return 4
+  end
+  return 1
+end
+
+local function splitUtf8Text(text, byteLimit)
+  if byteLimit <= 0 then
+    error("telegram: markdown byte limit must be positive")
+  end
+  local parts = {}
+  local cur = {}
+  local curBytes = 0
+  local i = 1
+  local len = #text
+  while i <= len do
+    local n = utf8SeqLen(string.byte(text, i))
+    local j = math.min(len, i + n - 1)
+    local ch = text:sub(i, j)
+    local size = #ch
+    if size > byteLimit then
+      error("telegram: markdown contains an oversized character")
+    end
+    if curBytes > 0 and curBytes + size > byteLimit then
+      parts[#parts + 1] = table.concat(cur)
+      cur = {}
+      curBytes = 0
+    end
+    cur[#cur + 1] = ch
+    curBytes = curBytes + size
+    i = j + 1
+  end
+  if curBytes > 0 then
+    parts[#parts + 1] = table.concat(cur)
+  end
+  return parts
+end
+
+local function countSubstring(haystack, needle)
+  local n = 0
+  local pos = 1
+  while true do
+    local s, e = haystack:find(needle, pos, true)
+    if not s then
+      break
+    end
+    n = n + 1
+    pos = e + 1
+  end
+  return n
+end
+
+local function markdownBlocks(md)
+  local blocks = {}
+  local lines = {}
+  local fenceChar = nil
+  local fenceLen = 0
+  local detailsDepth = 0
+
+  for _, line in ipairs(splitLines(md)) do
+    local stripped = api.trim(line)
+    local marker = matchFence(line)
+    if fenceChar == nil and marker ~= nil then
+      fenceChar = marker:sub(1, 1)
+      fenceLen = #marker
+    elseif fenceChar ~= nil and stripped:sub(1, fenceLen) == string.rep(fenceChar, fenceLen) then
+      local tok = stripped:match("^(%S+)") or ""
+      if #tok >= fenceLen and isOnlyChar(tok, fenceChar) then
+        fenceChar = nil
+        fenceLen = 0
+      end
+    end
+
+    if fenceChar == nil then
+      local folded = stripped:lower()
+      detailsDepth = detailsDepth + countSubstring(folded, "<details")
+      detailsDepth = detailsDepth - countSubstring(folded, "</details>")
+      if detailsDepth < 0 then
+        detailsDepth = 0
+      end
+    end
+
+    if stripped == "" and fenceChar == nil and detailsDepth == 0 then
+      if #lines > 0 then
+        local blk = table.concat(lines, "\n"):gsub("^\n+", ""):gsub("\n+$", "")
+        if blk ~= "" then
+          blocks[#blocks + 1] = blk
+        end
+        lines = {}
+      end
+    else
+      lines[#lines + 1] = line
+    end
+  end
+
+  if #lines > 0 then
+    local blk = table.concat(lines, "\n"):gsub("^\n+", ""):gsub("\n+$", "")
+    if blk ~= "" then
+      blocks[#blocks + 1] = blk
+    end
+  end
+  return blocks
+end
+
+local function splitOversizedBlock(block)
+  local lines = splitLines(block)
+  if #lines >= 3 then
+    local marker = matchFence(lines[1])
+    if marker ~= nil then
+      local closing = api.trim(lines[#lines])
+      if #closing >= #marker and isOnlyChar(closing, marker:sub(1, 1)) then
+        local prefix = lines[1] .. "\n"
+        local suffix = "\n" .. lines[#lines]
+        local budget = M.MAX_RICH_MARKDOWN_BYTES - #prefix - #suffix
+        if budget > 0 then
+          local inner = {}
+          for i = 2, #lines - 1 do
+            inner[#inner + 1] = lines[i]
+          end
+          local pieces = {}
+          for _, part in ipairs(splitUtf8Text(table.concat(inner, "\n"), budget)) do
+            pieces[#pieces + 1] = prefix .. part .. suffix
+          end
+          return pieces
+        end
+      end
+    end
+  end
+
+  local pieces = {}
+  local current = ""
+  for _, line in ipairs(lines) do
+    local candidate = current == "" and line or (current .. "\n" .. line)
+    if richFits(candidate) then
+      current = candidate
+    else
+      if current ~= "" then
+        pieces[#pieces + 1] = current
+        current = ""
+      end
+      if #line <= M.MAX_RICH_MARKDOWN_BYTES then
+        current = line
+      else
+        for _, p in ipairs(splitUtf8Text(line, M.MAX_RICH_MARKDOWN_BYTES)) do
+          pieces[#pieces + 1] = p
+        end
+      end
+    end
+  end
+  if current ~= "" then
+    pieces[#pieces + 1] = current
+  end
+  return pieces
+end
+
+function M.splitRichMarkdown(md)
+  if type(md) ~= "string" or api.trim(md) == "" then
+    return {}
+  end
+  local pieces = {}
+  for _, blk in ipairs(markdownBlocks(md)) do
+    if richFits(blk) then
+      pieces[#pieces + 1] = blk
+    else
+      for _, p in ipairs(splitOversizedBlock(blk)) do
+        pieces[#pieces + 1] = p
+      end
+    end
+  end
+
+  local parts = {}
+  local current = ""
+  for _, piece in ipairs(pieces) do
+    local candidate = current == "" and piece or (current .. "\n\n" .. piece)
+    if richFits(candidate) then
+      current = candidate
+    else
+      if current ~= "" then
+        parts[#parts + 1] = current
+      end
+      current = piece
+    end
+  end
+  if current ~= "" then
+    parts[#parts + 1] = current
+  end
+  return parts
+end
+
+function M.plainRichMessage(md)
+  return {
+    blocks = api.jsonArray({
+      { type = "paragraph", text = md },
+    }),
+    skip_entity_detection = true,
+  }
+end
+
+function M.isRichMarkdownRejection(err)
+  if not api.isApiError(err) then
+    return false
+  end
+  if err.errorCode ~= 400 and err.status ~= 400 then
+    return false
+  end
+  local desc = (type(err.description) == "string" and err.description or api.errorMessage(err)):lower()
+  return desc:find("can't parse", 1, true) ~= nil
+    or desc:find("cannot parse", 1, true) ~= nil
+    or desc:find("parse error", 1, true) ~= nil
+    or desc:find("markdown", 1, true) ~= nil
+    or desc:find("message entity", 1, true) ~= nil
+    or desc:find("rich message entity", 1, true) ~= nil
+end
 
 local PHOTO_MIME_TYPES = {
   ["image/jpeg"] = true,
@@ -198,18 +501,22 @@ function M.sendOutbound(client, request, opts)
   request = type(request) == "table" and request or {}
 
   local parsed = api.parseTarget(request.target)
+  local expectedBotId = api.trim(opts.botId)
+  if parsed.botId and parsed.botId ~= "" and expectedBotId ~= "" and parsed.botId ~= expectedBotId then
+    error("telegram: outbound route belongs to another bot")
+  end
   local replyTo = M.parseReplyToId(request.replyToId)
   local body = api.isNull(request.body) and "" or tostring(request.body)
-  local chunks = markdown.splitMarkdownForTelegram(body, 4096)
+  local chunks = M.splitRichMarkdown(body)
   local attIds = api.isArray(request.attachmentIds) and request.attachmentIds or {}
   local preparedAtts = preflightAttachments(attIds)
 
   local sentIds = api.jsonArray({})
 
   local ok, resultOrErr = pcall(function()
-    -- 1. Send formatted HTML text chunks (with code-fence splits and automatic plain-text fallback on 400 parse error).
+    -- 1. Send Bot API 10.1 native Markdown rich messages (32 KiB / 500 blocks, automatic plain blocks fallback on 400).
     for i = 1, #chunks do
-      local chunk = chunks[i]
+      local chunkMd = chunks[i]
       local basePayload = {
         chat_id = parsed.chatId,
       }
@@ -223,29 +530,28 @@ function M.sendOutbound(client, request, opts)
         }
       end
 
-      local usePlainText = false
+      local usePlainBlocks = false
       local res = runWithRetries(function()
-        if usePlainText then
+        if usePlainBlocks then
           local payload = shallowCopy(basePayload)
-          payload.text = chunk.markdown
-          return client:call("sendMessage", payload, { timeoutMs = api.API_TIMEOUT_MS })
+          payload.rich_message = M.plainRichMessage(chunkMd)
+          return client:call("sendRichMessage", payload, { timeoutMs = api.API_TIMEOUT_MS })
         end
-        local htmlPayload = shallowCopy(basePayload)
-        htmlPayload.text = chunk.html
-        htmlPayload.parse_mode = "HTML"
+        local richPayload = shallowCopy(basePayload)
+        richPayload.rich_message = { markdown = chunkMd }
         local sendOk, sendRes = pcall(function()
-          return client:call("sendMessage", htmlPayload, { timeoutMs = api.API_TIMEOUT_MS })
+          return client:call("sendRichMessage", richPayload, { timeoutMs = api.API_TIMEOUT_MS })
         end)
         if sendOk then
           return sendRes
         end
-        if not markdown.isTelegramParseError(sendRes) then
+        if not M.isRichMarkdownRejection(sendRes) then
           error(sendRes)
         end
-        usePlainText = true
+        usePlainBlocks = true
         local plainPayload = shallowCopy(basePayload)
-        plainPayload.text = chunk.markdown
-        return client:call("sendMessage", plainPayload, { timeoutMs = api.API_TIMEOUT_MS })
+        plainPayload.rich_message = M.plainRichMessage(chunkMd)
+        return client:call("sendRichMessage", plainPayload, { timeoutMs = api.API_TIMEOUT_MS })
       end, isStopping)
 
       local messageId = extractValidMessageId(res)
@@ -253,7 +559,7 @@ function M.sendOutbound(client, request, opts)
         return {
           status = "unknown",
           ids = sentIds,
-          error = "telegram: sendMessage acknowledgement omitted valid message_id",
+          error = "telegram: sendRichMessage acknowledgement omitted valid message_id",
         }
       end
       sentIds[#sentIds + 1] = messageId
