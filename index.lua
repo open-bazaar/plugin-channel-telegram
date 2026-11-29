@@ -18,7 +18,6 @@ local api = require("./api")
 local markdown = require("./markdown")
 local outbound = require("./outbound")
 
-local KV_OFFSET_KEY = "tg:offset"
 local KV_HANDLE_PREFIX = "tg:handle:"
 local KV_TOPIC_PREFIX = "tg:topic:"
 
@@ -784,7 +783,10 @@ local function handleMessageUpdate(msg, isEdit)
 
   local chatId = chat.id
   local messageId = msg.message_id
-  local tsSec = isEdit and ((not api.isNull(msg.edit_date)) and msg.edit_date or msg.date) or msg.date
+  if isEdit and (api.isNull(msg.edit_date) or not api.isSafeInteger(msg.edit_date) or msg.edit_date < 0) then
+    return
+  end
+  local tsSec = isEdit and msg.edit_date or msg.date
   local topicId = extractTopicId(msg, 0)
   if
     not api.isSafeInteger(chatId)
@@ -1075,16 +1077,6 @@ end
 
 local function pollLoop()
   local offset = nil
-  local kvOk, saved = pcall(function()
-    return kv.get(KV_OFFSET_KEY)
-  end)
-  if kvOk and type(saved) == "string" and api.trim(saved) ~= "" then
-    local parsed = tonumber(saved)
-    if api.isSafeInteger(parsed) and parsed >= 0 then
-      offset = math.tointeger(parsed) or parsed
-    end
-  end
-
   local backoffMs = 1000
   local hadPollError = false
   local pollHttpTimeoutMs = (pollTimeoutSec + 10) * 1000
@@ -1155,9 +1147,6 @@ local function pollLoop()
           if offset == nil or nextOffset > offset then
             offset = nextOffset
           end
-          pcall(function()
-            kv.set(KV_OFFSET_KEY, api.intToString(offset))
-          end)
         end
       end
     else

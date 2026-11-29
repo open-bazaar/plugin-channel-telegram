@@ -416,10 +416,21 @@ func runLiveTelegramScenario(t *testing.T, bcnBin, testedToken, driverToken stri
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			_, _ = tested.call(ctx, "getUpdates", map[string]any{"timeout": 5})
 			cancel()
-			evs, _ := activeNode.EventsSince(conflictAfterSeq)
-			for _, ev := range evs {
-				if ev.Type == "channel.error" || ev.Type == "channel.disconnected" {
-					conflictSeq = ev.Seq
+			for {
+				evs, err := activeNode.EventsSince(conflictAfterSeq)
+				if err != nil || len(evs) == 0 {
+					break
+				}
+				for _, ev := range evs {
+					if ev.Seq > conflictAfterSeq {
+						conflictAfterSeq = ev.Seq
+					}
+					if ev.Type == "channel.error" || ev.Type == "channel.disconnected" {
+						conflictSeq = ev.Seq
+						break
+					}
+				}
+				if conflictSeq > 0 {
 					break
 				}
 			}
