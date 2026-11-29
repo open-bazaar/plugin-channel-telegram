@@ -16,8 +16,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/open-bazaar/test-bazaar-plugin/pkg/bcnacceptance"
 )
 
 const (
@@ -281,20 +279,15 @@ func TestLiveTelegramE2E(t *testing.T) {
 		t.Fatalf("invalid TELEGRAM_TEST_TOPIC_ID: %v", err)
 	}
 
-	skip := bcnacceptance.ParseCSVSet(os.Getenv("BCN_SKIP_SCENARIOS"))
 	bcnBin := resolveBCNBin(t)
 	for _, opening := range []string{"topic", "group"} {
-		if skip["opening="+opening] || skip[opening] {
-			t.Logf("[SKIP] telegram opening=%s disabled via BCN_SKIP_SCENARIOS", opening)
-			continue
-		}
 		t.Run("opening="+opening, func(t *testing.T) {
-			runLiveTelegramScenario(t, bcnBin, testedToken, driverToken, chatID, topicID, opening, skip)
+			runLiveTelegramScenario(t, bcnBin, testedToken, driverToken, chatID, topicID, opening)
 		})
 	}
 }
 
-func runLiveTelegramScenario(t *testing.T, bcnBin, testedToken, driverToken string, chatID, topicID int64, opening string, skip map[string]bool) {
+func runLiveTelegramScenario(t *testing.T, bcnBin, testedToken, driverToken string, chatID, topicID int64, opening string) {
 	artDir := artifactDir(t, "telegram-"+opening)
 	tmp := t.TempDir()
 	homeDir := filepath.Join(tmp, "home")
@@ -307,9 +300,6 @@ func runLiveTelegramScenario(t *testing.T, bcnBin, testedToken, driverToken stri
 
 	installPluginZip(t, bcnBin, homeDir, tgZip)
 	installPluginZip(t, bcnBin, homeDir, harnessZip)
-	patchReceiptOverrides(t, homeDir, "harness-e2e-echo", receiptOverrides{
-		ExecOverrides: map[string]string{"bcn": bcnBin},
-	})
 	expectedAttachment := copyFixtureAttachment(t, homeDir, agentID)
 
 	tested := newTGBot(testedToken)
@@ -343,8 +333,37 @@ func runLiveTelegramScenario(t *testing.T, bcnBin, testedToken, driverToken stri
 	}
 
 	var activeNode *runningBCN
+	collectOutboundTestedMsgs := func(node *runningBCN) {
+		if node == nil {
+			return
+		}
+		evs := node.RecordedEvents()
+		for _, ev := range evs {
+			if ev.Type != "channel.outbound.sent" {
+				continue
+			}
+			target := fmt.Sprint(ev.Payload["target"])
+			cid := chatID
+			if strings.HasPrefix(target, "dm:") {
+				rest := strings.TrimPrefix(target, "dm:")
+				if idx := strings.Index(rest, ":"); idx >= 0 {
+					rest = rest[:idx]
+				}
+				if parsed, perr := strconv.ParseInt(rest, 10, 64); perr == nil && parsed != 0 {
+					cid = parsed
+				}
+			}
+			rawIDs, _ := ev.Payload["providerMsgIds"].([]any)
+			for _, rawID := range rawIDs {
+				if mid, perr := strconv.ParseInt(fmt.Sprint(rawID), 10, 64); perr == nil && mid > 0 {
+					testedSent[cid] = append(testedSent[cid], mid)
+				}
+			}
+		}
+	}
 	t.Cleanup(func() {
 		if activeNode != nil {
+			collectOutboundTestedMsgs(activeNode)
 			activeNode.DumpEventsToFile(filepath.Join(artDir, "audit.jsonl"))
 			_ = activeNode.Stop()
 		}
@@ -393,10 +412,20 @@ func runLiveTelegramScenario(t *testing.T, bcnBin, testedToken, driverToken stri
 	}
 
 	// Start node with inline token first.
-	writeTelegramConfig(t, homeDir, agentID, "", testedToken, "", 20)
+	writeTelegramConfig(t, homeDir, agentID, testedToken, "")
 	activeNode = startBCNNode(t, bcnBin, homeDir, nil, filepath.Join(artDir, "node-inline.log"))
 
-	// 1. Connected identity + real 409 conflict recovery.
+	// 1. Connected identity + connection context + real 409 conflict recovery (0.3 F146 parity).
+	const expectedConn = "channel-telegram-1"
+	connAudit, err := activeNode.WaitEvent(60*time.Second, 0, func(ev auditEvent) bool {
+		return ev.Type == "channel.connection.connected" && ev.PluginID == "channel-telegram"
+	})
+	if err != nil {
+		t.Fatalf("wait channel.connection.connected: %v\nlog:\n%s", err, activeNode.LogText())
+	}
+	if fmt.Sprint(connAudit.Context["connection"]) != expectedConn {
+		t.Fatalf("expected channel.connection.connected context.connection=%q, got %+v", expectedConn, connAudit.Context)
+	}
 	connected, err := activeNode.WaitEvent(60*time.Second, 0, func(ev auditEvent) bool {
 		return ev.Type == "channel.connected" && ev.PluginID == "channel-telegram"
 	})
@@ -408,45 +437,50 @@ func runLiveTelegramScenario(t *testing.T, bcnBin, testedToken, driverToken stri
 		t.Fatalf("unexpected connected identity: %+v", idMap)
 	}
 
-	if !skip["conflict"] {
-		conflictAfterSeq := connected.Seq
-		conflictDeadline := time.Now().Add(liveWaitTimeout)
-		var conflictSeq int64
-		for time.Now().Before(conflictDeadline) {
-			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-			_, _ = tested.call(ctx, "getUpdates", map[string]any{"timeout": 5})
-			cancel()
-			for {
-				evs, err := activeNode.EventsSince(conflictAfterSeq)
-				if err != nil || len(evs) == 0 {
-					break
+	conflictAfterSeq := connected.Seq
+	conflictDeadline := time.Now().Add(liveWaitTimeout)
+	var failedEv auditEvent
+	for time.Now().Before(conflictDeadline) {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		_, _ = tested.call(ctx, "getUpdates", map[string]any{"timeout": 5})
+		cancel()
+		evs, err := activeNode.EventsSinceAll(conflictAfterSeq)
+		if err == nil {
+			for _, ev := range evs {
+				if ev.Seq > conflictAfterSeq {
+					conflictAfterSeq = ev.Seq
 				}
-				for _, ev := range evs {
-					if ev.Seq > conflictAfterSeq {
-						conflictAfterSeq = ev.Seq
-					}
-					if ev.Type == "channel.error" || ev.Type == "channel.disconnected" {
-						conflictSeq = ev.Seq
-						break
-					}
-				}
-				if conflictSeq > 0 {
+				if ev.Type == "channel.connection.failed" && ev.PluginID == "channel-telegram" {
+					failedEv = ev
 					break
 				}
 			}
-			if conflictSeq > 0 {
-				break
-			}
-			time.Sleep(500 * time.Millisecond)
 		}
-		if conflictSeq == 0 {
-			t.Fatalf("did not observe 409 conflict channel.error event")
+		if failedEv.Seq > 0 {
+			break
 		}
-		if _, err := activeNode.WaitEvent(60*time.Second, conflictSeq, func(ev auditEvent) bool {
-			return ev.Type == "channel.connected" && ev.PluginID == "channel-telegram"
-		}); err != nil {
-			t.Fatalf("wait channel.connected after 409 conflict: %v", err)
-		}
+		time.Sleep(500 * time.Millisecond)
+	}
+	if failedEv.Seq == 0 {
+		t.Fatalf("did not observe channel.connection.failed on 409 conflict")
+	}
+	if fmt.Sprint(failedEv.Context["connection"]) != expectedConn {
+		t.Fatalf("expected 409 channel.connection.failed context.connection=%q, got %+v", expectedConn, failedEv.Context)
+	}
+	if r, ok := failedEv.Payload["retry_in_ms"].(float64); !ok || r <= 0 {
+		t.Fatalf("expected 409 channel.connection.failed retry_in_ms > 0, got %+v", failedEv.Payload)
+	}
+	if errKind := strings.TrimSpace(fmt.Sprint(failedEv.Error["kind"])); errKind == "" || errKind == "<nil>" {
+		t.Fatalf("expected 409 channel.connection.failed error.kind non-empty, got %+v", failedEv.Error)
+	}
+	recovered, err := activeNode.WaitEvent(60*time.Second, failedEv.Seq, func(ev auditEvent) bool {
+		return ev.Type == "channel.connection.connected" && ev.PluginID == "channel-telegram"
+	})
+	if err != nil {
+		t.Fatalf("wait channel.connection.connected after 409 conflict: %v", err)
+	}
+	if fmt.Sprint(recovered.Context["connection"]) != expectedConn {
+		t.Fatalf("expected recovered context.connection=%q, got %+v", expectedConn, recovered.Context)
 	}
 
 	// 2. Opening message + pending review + approve + reply verification.
@@ -490,10 +524,24 @@ func runLiveTelegramScenario(t *testing.T, bcnBin, testedToken, driverToken stri
 		time.Sleep(500 * time.Millisecond)
 	}
 	if reviewConv.ID == "" {
-		evs, _ := activeNode.EventsSince(0)
+		evs, _ := activeNode.EventsSinceAll(0)
 		t.Fatalf("timed out waiting for pending review on target %s (pending=%+v, events=%d)", expectedTarget, lastRevs, len(evs))
 	}
-	// If opening in a topic, approving the parent group should cascade; if opening in group, approving group cascades to topics too.
+	if opening == "topic" {
+		// 0.3 parity (test_e2e.py:364-370, F146): opening in a forum topic must ALSO emit the
+		// main-group placeholder channel.received before approving the topic.
+		groupTarget := fmt.Sprintf("group:%d", chatID)
+		sawGroupReceived := false
+		for _, ev := range activeNode.RecordedEvents() {
+			if ev.Type == "channel.received" && fmt.Sprint(ev.Payload["target"]) == groupTarget {
+				sawGroupReceived = true
+				break
+			}
+		}
+		if !sawGroupReceived {
+			t.Fatalf("opening=topic expected channel.received for parent group target %s", groupTarget)
+		}
+	}
 	runBCN(t, bcnBin, homeDir, nil, "agent", "review", "approve", reviewConv.ID)
 
 	answer := inbox.wait(t, func(msg map[string]any) bool {
@@ -637,6 +685,7 @@ func runLiveTelegramScenario(t *testing.T, bcnBin, testedToken, driverToken stri
 	}
 
 	// 9. Restart node using tokenEnv (no inline token) and verify live reply + zero token leak.
+	collectOutboundTestedMsgs(activeNode)
 	activeNode.DumpEventsToFile(filepath.Join(artDir, "audit-inline.jsonl"))
 	_ = activeNode.Stop()
 	if strings.Contains(activeNode.LogText(), testedToken) {
@@ -644,7 +693,7 @@ func runLiveTelegramScenario(t *testing.T, bcnBin, testedToken, driverToken stri
 	}
 	activeNode = nil
 
-	writeTelegramConfig(t, homeDir, agentID, "", "", "TELEGRAM_TEST_BOT_TOKEN", 20)
+	writeTelegramConfig(t, homeDir, agentID, "", "TELEGRAM_TEST_BOT_TOKEN")
 	activeNode = startBCNNode(t, bcnBin, homeDir, map[string]string{
 		"TELEGRAM_TEST_BOT_TOKEN": testedToken,
 	}, filepath.Join(artDir, "node-env.log"))

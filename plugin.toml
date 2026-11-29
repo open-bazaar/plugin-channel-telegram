@@ -12,6 +12,7 @@ capabilities = [
   "interactive_prompt",
   "dm_resolve",
   "conversation_key",
+  "lazy_attachments",
 ]
 
 [permissions]
@@ -25,23 +26,30 @@ additional_properties = false
 
 [config_schema.properties.token]
 type = "string"
-title = "Bot Token"
-description = "Telegram Bot API token obtained from @BotFather"
+title = "Bot token"
+description = "The token @BotFather gave the bot."
+empty = "Read from the environment variable"
 write_only = true
 
 [config_schema.properties.tokenEnv]
 type = "string"
-title = "Bot Token Env Var"
-description = "Optional environment variable name containing the Telegram Bot API token"
+title = "Bot token environment variable"
+description = "The name of an environment variable on the computer that holds the bot token; Bot token wins when both are set."
 
-[config_schema.properties.apiBase]
-type = "string"
-title = "API Base URL"
-description = "Optional Telegram Bot API base URL override"
-default = "https://api.telegram.org"
+[config_schema.x-locales.en]
+"token_env.title" = "Bot token environment variable"
+"token_env.description" = "The name of an environment variable on the computer that holds the bot token; Bot token wins when both are set."
+"tokenEnv.title" = "Bot token environment variable"
+"tokenEnv.description" = "The name of an environment variable on the computer that holds the bot token; Bot token wins when both are set."
+"token.title" = "Bot token"
+"token.description" = "The token @BotFather gave the bot."
+"token.empty" = "Read from the environment variable"
 
-[config_schema.properties.pollTimeoutSec]
-type = "integer"
-title = "Poll Timeout (seconds)"
-description = "Long polling timeout per getUpdates request (1-50)"
-default = 50
+[config_schema.x-locales.zh-CN]
+"token_env.title" = "Bot Token 环境变量"
+"token_env.description" = "电脑上存放 Bot Token 的环境变量名；与 Bot Token 都填写时以 Bot Token 为准。"
+"tokenEnv.title" = "Bot Token 环境变量"
+"tokenEnv.description" = "电脑上存放 Bot Token 的环境变量名；与 Bot Token 都填写时以 Bot Token 为准。"
+"token.title" = "Bot Token"
+"token.description" = "@BotFather 给这个机器人的 Token。"
+"token.empty" = "从环境变量读取"

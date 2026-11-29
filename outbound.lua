@@ -17,9 +17,7 @@ local M = {}
 M.MAX_UPLOAD_BYTES = 50 * 1024 * 1024 -- 50 MiB Telegram Bot API limit
 M.MAX_RICH_MARKDOWN_BYTES = 32768 -- 32 KiB Bot API 10.1 sendRichMessage limit
 M.MAX_RICH_BLOCKS = 500
-M.MAX_SEND_ATTEMPTS = 3
-M.RETRY_MIN_MS = 250
-M.RETRY_MAX_MS = 4000
+M.DEFAULT_SEND_TIMEOUT_MS = 600000 -- 0.3 parity (ChannelSendAttempt 600s default, F31)
 
 local function splitLines(text)
   local lines = {}
@@ -336,51 +334,35 @@ function M.parseReplyToId(value)
   return api.parsePositiveIntId(raw, "replyToId")
 end
 
-local function computeRetryDelayMs(attempt, retryAfterSec)
-  if api.isFiniteNumber(retryAfterSec) and retryAfterSec > 0 then
-    return math.ceil(retryAfterSec * 1000)
+-- 0.3 parity (outbound.py:150-166, 210-225, F32/F117):
+-- Hand retries solely to the host's shared ChannelRetryPolicy:
+--   - TelegramApiError with explicit retry_after -> ChannelRateLimitError (retryable=true)
+--   - TelegramTransportError -> ChannelConnectionError(delivery="not_sent") (retryable=true)
+--   - Any other TelegramApiError (including bare 429 without retry_after or 5xx) -> ChannelRejectedError (retryable=false)
+local function isRetryableSendError(err)
+  if api.isApiError(err) then
+    return err.retryAfter ~= nil
   end
-  local base = math.min(M.RETRY_MIN_MS * (2 ^ attempt), M.RETRY_MAX_MS)
-  local jitterRange = math.max(1, math.floor(base * 0.25))
-  local jitter = math.floor(math.random() * jitterRange)
-  return math.min(M.RETRY_MAX_MS, math.max(M.RETRY_MIN_MS, base + jitter))
-end
-
--- 0.3 parity (sending.py / contrib-telegram): only retry definitive not-sent rate limits (429)
--- on non-idempotent outbound sends; NEVER retry 5xx because the server may have accepted the message.
-local function isRetryableApiError(err)
-  if not api.isApiError(err) then
-    return false
-  end
-  if err.retryAfter ~= nil then
-    return true
-  end
-  if err.errorCode == 429 or err.status == 429 then
-    return true
+  if api.isTransportError(err) then
+    return not err.aborted
   end
   return false
 end
 
-local function isUncertainApiError(err)
-  return api.isApiError(err) and type(err.status) == "number" and err.status >= 500 and err.status < 600
-end
-
-local function runWithRetries(fn, isStopping)
-  local lastErr = nil
-  for attempt = 0, M.MAX_SEND_ATTEMPTS - 1 do
-    local ok, res = pcall(fn)
-    if ok then
-      return res
+local function classifySendErrorKind(err)
+  if api.isApiError(err) then
+    if err.retryAfter ~= nil then
+      return "rate_limit"
     end
-    lastErr = res
-    if attempt + 1 < M.MAX_SEND_ATTEMPTS and (not isStopping()) and isRetryableApiError(res) then
-      local delayMs = computeRetryDelayMs(attempt, res.retryAfter)
-      task.sleep(api.clampDelayMs(delayMs))
-    else
-      error(res)
-    end
+    return "rejected"
   end
-  error(lastErr)
+  if api.isTransportError(err) then
+    if err.timedOut then
+      return "timeout"
+    end
+    return "connection"
+  end
+  return "rejected"
 end
 
 local function extractValidMessageId(messageObj)
@@ -394,12 +376,21 @@ local function extractValidMessageId(messageObj)
   return nil
 end
 
-local function preflightAttachments(attachmentIds)
+local function preflightAttachments(attachmentIds, attachmentSpecs)
   if #attachmentIds == 0 then
     return {}
   end
   if not attachments then
     error("telegram: attachments permission not granted")
+  end
+  local specsById = {}
+  if api.isArray(attachmentSpecs) then
+    for i = 1, #attachmentSpecs do
+      local sp = attachmentSpecs[i]
+      if type(sp) == "table" and type(sp.attachmentId) == "string" and #sp.attachmentId > 0 then
+        specsById[sp.attachmentId] = sp
+      end
+    end
   end
   local prepared = {}
   for i = 1, #attachmentIds do
@@ -408,6 +399,7 @@ local function preflightAttachments(attachmentIds)
     if type(meta) ~= "table" then
       error("telegram: attachment metadata unavailable: " .. tostring(attId))
     end
+    local spec = specsById[attId] or (api.isArray(attachmentSpecs) and attachmentSpecs[i] or nil)
     local filename = (type(meta.filename) == "string" and #meta.filename > 0) and meta.filename or "attachment"
     if filename:find("[\r\n]") then
       error("telegram: attachment filename contains a line break: " .. filename)
@@ -420,6 +412,18 @@ local function preflightAttachments(attachmentIds)
     if api.isFiniteNumber(size) and size > M.MAX_UPLOAD_BYTES then
       error("telegram: attachment exceeds 50 MiB limit: " .. filename)
     end
+    -- 0.3 parity (outbound.py / attachments.py, F19): verify sizeBytes and sha256 against initial spec.
+    if type(spec) == "table" then
+      local expectedSize = (not api.isNull(spec.sizeBytes) and tonumber(spec.sizeBytes)) or nil
+      if expectedSize ~= nil and expectedSize > 0 and size ~= expectedSize then
+        error("telegram: attachment changed after preflight (size mismatch): " .. filename)
+      end
+      local expectedSha = type(spec.sha256) == "string" and spec.sha256 or ""
+      local actualSha = type(meta.sha256) == "string" and meta.sha256 or ""
+      if expectedSha ~= "" and actualSha ~= "" and actualSha:lower() ~= expectedSha:lower() then
+        error("telegram: attachment changed after preflight (sha256 mismatch): " .. filename)
+      end
+    end
     prepared[#prepared + 1] = {
       attachmentId = attId,
       filename = filename,
@@ -430,7 +434,7 @@ local function preflightAttachments(attachmentIds)
   return prepared
 end
 
-local function uploadAttachmentMethod(client, method, fieldName, att, fields)
+local function uploadAttachmentMethod(client, method, fieldName, att, fields, timeoutMs)
   local ok, up = pcall(attachments.upload, {
     attachmentId = att.attachmentId,
     url = client:methodUrl(method),
@@ -439,11 +443,11 @@ local function uploadAttachmentMethod(client, method, fieldName, att, fields)
     fields = fields,
     filename = att.filename,
     contentType = att.contentType,
-    timeoutMs = api.FILE_TIMEOUT_MS,
+    timeoutMs = timeoutMs,
   })
   if not ok then
     error(api.newTransportError(method, "UploadError", client:redact(api.errorMessage(up)), {
-      ambiguous = true,
+      ambiguous = false,
     }))
   end
 
@@ -531,19 +535,26 @@ function M.sendOutbound(client, request, opts)
   local chunks = M.splitRichMarkdown(body)
   local attIds = api.isArray(request.attachmentIds) and request.attachmentIds or {}
   local attPaths = api.isArray(request.attachmentPaths) and request.attachmentPaths or {}
-  local prepOk, preparedAtts = pcall(preflightAttachments, attIds)
+  local attSpecs = api.isArray(request.attachments) and request.attachments or nil
+  local prepOk, preparedAtts = pcall(preflightAttachments, attIds, attSpecs)
   if not prepOk then
     return {
       status = "failed",
+      errorKind = "rejected",
       retryable = false,
       error = client:redact(api.errorMessage(preparedAtts)),
     }
   end
 
+  -- 0.3 parity (F31): respect the per-operation timeout supplied by the host (600s default).
+  local rawTimeout = (not api.isNull(request.timeoutMs)) and tonumber(request.timeoutMs) or nil
+  local opTimeoutMs = (api.isFiniteNumber(rawTimeout) and rawTimeout > 0) and rawTimeout or M.DEFAULT_SEND_TIMEOUT_MS
+
   -- 0.3 parity (sending.py:111-116): empty send fails cleanly instead of reporting sent.
   if #chunks == 0 and #preparedAtts == 0 then
     return {
       status = "failed",
+      errorKind = "rejected",
       retryable = false,
       error = "telegram: empty outbound message",
     }
@@ -580,35 +591,30 @@ function M.sendOutbound(client, request, opts)
           basePayload.message_thread_id = parsed.topicId
         end
         if i == 1 and replyTo ~= nil then
+          -- 0.3 parity (outbound.py:130-133, F123): pass only message_id (no allow_sending_without_reply).
           basePayload.reply_parameters = {
             message_id = replyTo,
-            allow_sending_without_reply = true,
           }
         end
 
-        local usePlainBlocks = false
-        local res = runWithRetries(function()
-          if usePlainBlocks then
-            local payload = shallowCopy(basePayload)
-            payload.rich_message = M.plainRichMessage(chunkMd)
-            return client:call("sendRichMessage", payload, { timeoutMs = api.API_TIMEOUT_MS })
-          end
-          local richPayload = shallowCopy(basePayload)
-          richPayload.rich_message = { markdown = chunkMd }
-          local sendOk, sendRes = pcall(function()
-            return client:call("sendRichMessage", richPayload, { timeoutMs = api.API_TIMEOUT_MS })
-          end)
-          if sendOk then
-            return sendRes
-          end
+        local deliveryFormat = "markdown"
+        local richPayload = shallowCopy(basePayload)
+        richPayload.rich_message = { markdown = chunkMd }
+        local res
+        local sendOk, sendRes = pcall(function()
+          return client:call("sendRichMessage", richPayload, { timeoutMs = opTimeoutMs })
+        end)
+        if sendOk then
+          res = sendRes
+        else
           if not M.isRichMarkdownRejection(sendRes) then
             error(sendRes)
           end
-          usePlainBlocks = true
+          deliveryFormat = "blocks"
           local plainPayload = shallowCopy(basePayload)
           plainPayload.rich_message = M.plainRichMessage(chunkMd)
-          return client:call("sendRichMessage", plainPayload, { timeoutMs = api.API_TIMEOUT_MS })
-        end, isStopping)
+          res = client:call("sendRichMessage", plainPayload, { timeoutMs = opTimeoutMs })
+        end
 
         local messageId = extractValidMessageId(res)
         if not messageId then
@@ -625,6 +631,11 @@ function M.sendOutbound(client, request, opts)
           status = "sent",
           providerMsgId = messageId,
           body = chunkMd,
+          receipt = {
+            ordinal = partIdx,
+            kind = "rich_message",
+            format = deliveryFormat,
+          },
         })
       end
     end
@@ -642,16 +653,13 @@ function M.sendOutbound(client, request, opts)
           fields.message_thread_id = api.intToString(parsed.topicId)
         end
         if #chunks == 0 and i == 1 and replyTo ~= nil then
+          -- 0.3 parity (outbound.py:195-198, F123): pass only message_id.
           fields.reply_parameters = json.encode({
             message_id = replyTo,
-            allow_sending_without_reply = true,
           })
         end
 
-        local messageId = runWithRetries(function()
-          return uploadAttachmentMethod(client, "sendDocument", "document", att, fields)
-        end, isStopping)
-
+        local messageId = uploadAttachmentMethod(client, "sendDocument", "document", att, fields, opTimeoutMs)
         if not messageId then
           return {
             status = "unknown",
@@ -671,6 +679,13 @@ function M.sendOutbound(client, request, opts)
           providerMsgId = messageId,
           body = "",
           attachmentPaths = deliveredPaths,
+          receipt = {
+            ordinal = partIdx,
+            kind = "document",
+            name = att.filename,
+            media_type = att.contentType,
+            size_bytes = att.size,
+          },
         })
       end
     end
@@ -691,14 +706,8 @@ function M.sendOutbound(client, request, opts)
   end
 
   local safeErr = client:redact(api.errorMessage(err))
-  if (api.isTransportError(err) and err.ambiguous) or isUncertainApiError(err) then
-    return {
-      status = "unknown",
-      ids = sentIds,
-      error = safeErr,
-    }
-  end
-  local retryable = isRetryableApiError(err)
+  local retryable = isRetryableSendError(err)
+  local errKind = classifySendErrorKind(err)
   local retryAfterMs = (api.isApiError(err) and api.isFiniteNumber(err.retryAfter) and err.retryAfter > 0)
     and math.ceil(err.retryAfter * 1000)
     or nil
@@ -707,13 +716,16 @@ function M.sendOutbound(client, request, opts)
       status = "partial",
       ids = sentIds,
       error = safeErr,
+      errorKind = errKind,
     }
-    if retryable and failedPartIdx > 0 then
+    if retryable then
       partialRes.retryable = true
       partialRes.nextPartIndex = failedPartIdx
       if retryAfterMs then
         partialRes.retryAfterMs = retryAfterMs
       end
+    else
+      partialRes.retryable = false
     end
     return partialRes
   end
@@ -721,6 +733,7 @@ function M.sendOutbound(client, request, opts)
     status = "failed",
     retryable = retryable,
     error = safeErr,
+    errorKind = errKind,
   }
   if retryAfterMs then
     failRes.retryAfterMs = retryAfterMs

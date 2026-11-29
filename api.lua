@@ -729,20 +729,25 @@ function M.parentConversationKeyFor(chatType, chatId, topicId, botId)
   return ""
 end
 
--- Sanitize display names by removing ']' and Unicode Cc / Zl / Zp characters.
+-- 0.3 parity (channel.py:976-986, F122): reject the entire display name when it contains ']'
+-- or any Unicode Cc / Zl / Zp control/separator character instead of silently rewriting it.
 function M.sanitizeDisplayName(value)
-  if type(value) ~= "string" then
+  if type(value) ~= "string" or M.trim(value) == "" then
     return ""
   end
-  local s = value
-  s = s:gsub("[\0-\31\127]", " ")
-  s = s:gsub("\194[\128-\159]", " ")
-  s = s:gsub("\u{2028}", " ")
-  s = s:gsub("\u{2029}", " ")
-  s = s:gsub("%]", "")
-  s = s:gsub("%s+", " ")
-  s = s:gsub("^ ", ""):gsub(" $", "")
-  return s
+  if value:find("%]", 1) ~= nil then
+    return ""
+  end
+  if value:find("[\0-\31\127]") ~= nil then
+    return ""
+  end
+  if value:find("\194[\128-\159]") ~= nil then
+    return ""
+  end
+  if value:find("\u{2028}", 1, true) ~= nil or value:find("\u{2029}", 1, true) ~= nil then
+    return ""
+  end
+  return value
 end
 
 return M

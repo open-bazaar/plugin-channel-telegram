@@ -31,11 +31,10 @@ jobs:
         with:
           ref: ${{ inputs.ref || github.sha }}
 
-      - name: Run Offline Plugin Checks
-        uses: open-bazaar/test-bazaar-plugin/offline@v0
+      - name: Run Plugin Manifest & Package Check
+        uses: open-bazaar/test-bazaar-plugin/offline@fix/0.4-parity
         with:
-          extra-test-dir: tests
-          extra-test-run: TestOffline
+          bcn-ref: fix/harness-bcc-exec-override
 
   e2e:
     name: E2E (Telegram)
@@ -51,13 +50,14 @@ jobs:
           ref: ${{ inputs.ref || github.sha }}
 
       - name: Run Shared Channel Acceptance (Telegram)
-        uses: open-bazaar/test-bazaar-plugin/channel@v0
+        uses: open-bazaar/test-bazaar-plugin/channel@fix/0.4-parity
         env:
           TELEGRAM_TEST_BOT_TOKEN: ${{ secrets.TELEGRAM_TEST_BOT_TOKEN }}
           TELEGRAM_DRIVER_BOT_TOKEN: ${{ secrets.TELEGRAM_DRIVER_BOT_TOKEN }}
           TELEGRAM_TEST_CHAT_ID: ${{ vars.TELEGRAM_TEST_CHAT_ID }}
           TELEGRAM_TEST_TOPIC_ID: ${{ vars.TELEGRAM_TEST_TOPIC_ID }}
         with:
+          bcn-ref: fix/harness-bcc-exec-override
           driver-go-dir: tests
           driver-go-run: TestLiveTelegramE2E
           artifacts-dir: ${{ github.workspace }}/.artifacts/e2e

@@ -4,7 +4,9 @@ local task = require("bazaar.task")
 local timers = require("bazaar.timers")
 local time = require("bazaar.time")
 local crypto = require("bazaar.crypto")
+local json = require("bazaar.json")
 local log = require("bazaar.log")
+local audit = require("bazaar.audit")
 local secrets = require("bazaar.secrets")
 local kv = require("bazaar.kv")
 local okAttachments, attachments = pcall(function()
@@ -12,6 +14,12 @@ local okAttachments, attachments = pcall(function()
 end)
 if not okAttachments then
   attachments = nil
+end
+local okReview, reviewMod = pcall(function()
+  return require("bazaar.review")
+end)
+if not okReview then
+  reviewMod = nil
 end
 
 local api = require("./api")
@@ -24,7 +32,6 @@ local KV_TOPIC_PREFIX = "tg:topic:"
 local DEFAULT_POLL_TIMEOUT_SEC = 50
 local STARTUP_TIMEOUT_MS = 60000
 local MAX_BACKOFF_MS = 30000
-local TYPING_COOLDOWN_MS = 4000
 local DISCONNECT_EDIT_TIMEOUT_MS = 3000
 local RESOLVED_TOKEN_LIMIT = 256
 local MAX_RICH_BLOCKS = 500
@@ -63,8 +70,34 @@ local promptTokensById = {} -- promptId -> token
 local resolvedPromptTokens = {} -- token -> status label
 local resolvedTokenOrder = {} -- FIFO order list bounded at RESOLVED_TOKEN_LIMIT
 
--- Event-driven typing cooldown per target (0.3 turn_events parity).
-local lastTypingSentMs = {} -- targetKey -> monotonic ms
+-- 0.3 parity (channel.py:320-346, F119): per-target in-flight typing guard (NOT fixed cooldown).
+local typingInFlight = {} -- targetKey -> true while sendChatAction is in flight
+-- 0.3 parity (channel.py:147,762-770): emit at most one main-group placeholder message per chat per connection.
+local groupMessagesEmitted = {} -- chatId -> true
+
+local function emitAudit(eventType, payload, errObj, level)
+  if type(audit) ~= "table" or type(audit.emit) ~= "function" then
+    return
+  end
+  local opts = {}
+  if errObj ~= nil then
+    local errKind = "Error"
+    if api.isApiError(errObj) then
+      errKind = "TelegramApiError"
+    elseif api.isTransportError(errObj) then
+      errKind = errObj.timedOut and "TimeoutError" or "TelegramTransportError"
+    elseif type(errObj) == "table" and type(errObj.kind) == "string" then
+      errKind = errObj.kind
+    end
+    local msg = type(errObj) == "table" and type(errObj.message) == "string" and errObj.message
+      or (client and client:redact(api.errorMessage(errObj)) or api.errorMessage(errObj))
+    opts.error = { kind = errKind, message = msg }
+    opts.level = level or "error"
+  elseif level then
+    opts.level = level
+  end
+  pcall(audit.emit, eventType, payload or {}, opts)
+end
 
 local function interruptibleSleep(ms)
   if stopping then
@@ -246,12 +279,16 @@ local function displayNameForChat(chat, topicName)
   if chat.type == "private" then
     return displayNameForUser(chat)
   end
+  -- 0.3 parity (channel.py _topic_presentation, F122): forum topics present their standalone topic name.
+  local cleanTopic = api.sanitizeDisplayName(topicName)
+  if cleanTopic ~= "" then
+    return cleanTopic
+  end
   local base = api.sanitizeDisplayName(chat.title)
   if base == "" then
     base = (not api.isNull(chat.id)) and api.intToString(chat.id) or ""
   end
-  local cleanTopic = api.sanitizeDisplayName(topicName)
-  return cleanTopic ~= "" and (base .. " / " .. cleanTopic) or base
+  return base
 end
 
 local function extractSender(msg, fallbackChatId)
@@ -284,11 +321,23 @@ local function extractSender(msg, fallbackChatId)
       senderType = "unknown",
     }
   end
+  -- 0.3 parity (channel.py:1012-1018, F122): when neither `from` nor `sender_chat` is present,
+  -- fall back to this bot's own identity with kind="agent".
+  if botIdentity then
+    local botHandle = (type(botIdentity.username) == "string" and #botIdentity.username > 0) and botIdentity.username or ""
+    local botDisplay = (type(botIdentity.firstName) == "string" and #botIdentity.firstName > 0) and botIdentity.firstName or ""
+    return {
+      senderId = tostring(botIdentity.id or ""),
+      senderHandle = botHandle,
+      senderName = botDisplay,
+      senderType = "agent",
+    }
+  end
   return {
     senderId = (not api.isNull(fallbackChatId)) and api.intToString(fallbackChatId) or "",
     senderHandle = "",
     senderName = "",
-    senderType = "unknown",
+    senderType = "agent",
   }
 end
 
@@ -586,63 +635,104 @@ local function classifyAttachmentErrorKind(err)
   return "DownloadError"
 end
 
-local function materializeAttachments(sources)
+-- 0.3 parity (attachments.py:132-164, F17/F116): emit lazy attachment descriptors during inbound
+-- mapping WITHOUT downloading file bodies before conversation review approval and deduplication.
+local function buildLazyAttachments(sources)
   local out = api.jsonArray({})
   if #sources == 0 then
     return out
   end
   for i = 1, #sources do
     local item = sources[i]
-    if not attachments then
-      out[#out + 1] = {
+    out[#out + 1] = {
+      ordinal = i,
+      kind = item.kind or "",
+      filename = item.filename,
+      contentType = item.contentType or "",
+      remoteRef = json.encode({
+        fileId = item.fileId,
+        kind = item.kind or "",
         filename = item.filename,
         contentType = item.contentType or "",
-        status = "failed",
-        errorReason = "telegram_attachment_failed:PermissionError",
-      }
-    else
-      local ok, metaOrErr = pcall(function()
-        local fileInfo = client:call("getFile", { file_id = item.fileId }, { timeoutMs = api.FILE_TIMEOUT_MS })
-        if type(fileInfo.file_path) ~= "string" or #fileInfo.file_path == 0 then
-          error("Telegram getFile omitted file_path")
-        end
-        local dlOpts = {
-          url = client:fileUrl(fileInfo.file_path),
-          filename = item.filename,
-          timeoutMs = api.FILE_TIMEOUT_MS,
-        }
-        if item.contentType and #item.contentType > 0 then
-          dlOpts.contentType = item.contentType
-        end
-        return attachments.download(dlOpts)
-      end)
-      if ok then
-        local meta = metaOrErr
-        out[#out + 1] = {
-          attachmentId = meta.attachmentId,
-          filename = (type(meta.filename) == "string" and #meta.filename > 0) and meta.filename or item.filename,
-          contentType = (type(meta.contentType) == "string" and #meta.contentType > 0) and meta.contentType or (item.contentType or ""),
-          sizeBytes = meta.size,
-          sha256 = meta.sha256,
-        }
-      else
-        local reason = client and client:redact(api.errorMessage(metaOrErr)) or api.errorMessage(metaOrErr)
-        local sanitizedReason = "telegram_attachment_failed:" .. classifyAttachmentErrorKind(metaOrErr)
-        log.warn("telegram attachment download failed", {
-          fileId = item.fileId,
-          filename = item.filename,
-          error = reason,
-        })
-        out[#out + 1] = {
-          filename = item.filename,
-          contentType = item.contentType or "",
-          status = "failed",
-          errorReason = sanitizedReason,
-        }
-      end
-    end
+      }),
+    }
   end
   return out
+end
+
+-- 0.3 parity (F17/F125): host calls downloadAttachment ONLY after the conversation is approved
+-- and the message is newly recorded; streams with maxBytes = 0 (unlimited, bounded only by Telegram).
+local function downloadAttachment(req)
+  local att = type(req) == "table" and type(req.attachment) == "table" and req.attachment or {}
+  local filename = (type(att.filename) == "string" and #att.filename > 0) and att.filename or "attachment"
+  local contentType = (type(att.contentType) == "string" and #att.contentType > 0) and att.contentType or ""
+  if not client then
+    return {
+      filename = filename,
+      contentType = contentType,
+      errorReason = "telegram_attachment_failed:ChannelStopped",
+    }
+  end
+  if not attachments then
+    return {
+      filename = filename,
+      contentType = contentType,
+      errorReason = "telegram_attachment_failed:PermissionError",
+    }
+  end
+  local ref = nil
+  if type(att.remoteRef) == "string" and #att.remoteRef > 0 then
+    local decOk, parsed = pcall(json.decode, att.remoteRef)
+    if decOk and type(parsed) == "table" then
+      ref = parsed
+    end
+  end
+  local fileId = (ref and type(ref.fileId) == "string" and #ref.fileId > 0) and ref.fileId or ""
+  if fileId == "" then
+    return {
+      filename = filename,
+      contentType = contentType,
+      errorReason = "telegram_attachment_failed:MissingFileId",
+    }
+  end
+  local ok, metaOrErr = pcall(function()
+    local fileInfo = client:call("getFile", { file_id = fileId }, { timeoutMs = api.FILE_TIMEOUT_MS })
+    if type(fileInfo.file_path) ~= "string" or #fileInfo.file_path == 0 then
+      error("Telegram getFile omitted file_path")
+    end
+    local dlOpts = {
+      url = client:fileUrl(fileInfo.file_path),
+      filename = filename,
+      timeoutMs = api.FILE_TIMEOUT_MS,
+      maxBytes = 0,
+    }
+    if #contentType > 0 then
+      dlOpts.contentType = contentType
+    end
+    return attachments.download(dlOpts)
+  end)
+  if ok then
+    local meta = metaOrErr
+    return {
+      attachmentId = meta.attachmentId,
+      filename = (type(meta.filename) == "string" and #meta.filename > 0) and meta.filename or filename,
+      contentType = (type(meta.contentType) == "string" and #meta.contentType > 0) and meta.contentType or contentType,
+      sizeBytes = meta.size,
+      sha256 = meta.sha256,
+    }
+  end
+  local reason = client and client:redact(api.errorMessage(metaOrErr)) or api.errorMessage(metaOrErr)
+  local sanitizedReason = "telegram_attachment_failed:" .. classifyAttachmentErrorKind(metaOrErr)
+  log.warn("telegram attachment download failed", {
+    fileId = fileId,
+    filename = filename,
+    error = reason,
+  })
+  return {
+    filename = filename,
+    contentType = contentType,
+    errorReason = sanitizedReason,
+  }
 end
 
 local function filterPlainObjects(list)
@@ -685,10 +775,7 @@ local function extractInboundContent(msg, opts)
   end
 
   local sources = collectAttachmentSources(msg)
-  local attList = api.jsonArray({})
-  if not opts.skipAttachments then
-    attList = materializeAttachments(sources)
-  end
+  local attList = buildLazyAttachments(sources)
 
   if body == nil then
     if #attList == 0 and #sources == 0 then
@@ -720,8 +807,9 @@ local function emitReplyBackfill(reply, ctx)
 
   cacheSenderHandle(reply)
 
-  -- 0.3 parity: never re-download quoted parent media on every reply.
-  local content = extractInboundContent(reply, { skipAttachments = true })
+  -- 0.3 parity (channel.py:891-914, F17/F116): preserve lazy attachment descriptors on quoted messages;
+  -- host deduplication skips re-downloading already imported messages.
+  local content = extractInboundContent(reply)
   if not content then
     return api.intToString(replyMsgId)
   end
@@ -744,7 +832,7 @@ local function emitReplyBackfill(reply, ctx)
     body = content.body,
     replyToId = "",
     editOfId = "",
-    editVersion = 0,
+    editVersion = "",
     mentionsAgent = false,
     silent = true,
     timestampMs = timestampMs,
@@ -759,12 +847,16 @@ local function emitReplyBackfill(reply, ctx)
       ev.parentDisplayName = ctx.parentDisplayName
     end
   end
+  if ctx.approved then
+    ev.meta = { review = "approved" }
+  end
   emitFn(ev)
   return api.intToString(replyMsgId)
 end
 
-local function handleMessageUpdate(msg, isEdit)
+local function handleMessageUpdate(msg, isEdit, updateId)
   if not api.isPlainObject(msg) or not api.isPlainObject(msg.chat) or not emitFn then
+    emitAudit("channel.update.filtered", { update_id = updateId, reason = "missing_chat" }, nil, "debug")
     return
   end
   if
@@ -773,17 +865,20 @@ local function handleMessageUpdate(msg, isEdit)
     and type(msg.from.id) == "number"
     and api.intToString(msg.from.id) == tostring(botIdentity.id)
   then
+    emitAudit("channel.update.filtered", { update_id = updateId, reason = "self_message" }, nil, "debug")
     return
   end
 
   local chat = msg.chat
   if not ALLOWED_CHAT_TYPES[chat.type] then
+    emitAudit("channel.update.filtered", { update_id = updateId, reason = "unsupported_chat_type", chat_type = tostring(chat.type or "") }, nil, "debug")
     return
   end
 
   local chatId = chat.id
   local messageId = msg.message_id
   if isEdit and (api.isNull(msg.edit_date) or not api.isSafeInteger(msg.edit_date) or msg.edit_date < 0) then
+    emitAudit("channel.update.filtered", { update_id = updateId, reason = "missing_edit_date" }, nil, "debug")
     return
   end
   local tsSec = isEdit and msg.edit_date or msg.date
@@ -797,6 +892,7 @@ local function handleMessageUpdate(msg, isEdit)
     or tsSec < 0
     or topicId == nil
   then
+    emitAudit("channel.update.filtered", { update_id = updateId, reason = "invalid_message_fields" }, nil, "debug")
     return
   end
 
@@ -808,9 +904,10 @@ local function handleMessageUpdate(msg, isEdit)
   local topicName = resolveTopicName(msg, chatId, topicId)
   cacheSenderHandle(msg)
 
-  -- 0.3 parity: edited messages update text/caption without re-downloading media.
-  local content = extractInboundContent(msg, { skipAttachments = isEdit == true })
+  -- 0.3 parity (channel.py:819-835, F17/F116): include lazy attachment descriptors on BOTH normal and edited messages.
+  local content = extractInboundContent(msg)
   if not content then
+    emitAudit("channel.update.filtered", { update_id = updateId, reason = "empty_content" }, nil, "debug")
     return
   end
 
@@ -837,6 +934,47 @@ local function handleMessageUpdate(msg, isEdit)
   local historical = startedAtSec > 0 and tsSec < startedAtSec
   local silent = historical and (not addressedToBot)
 
+  -- 0.3 parity (channel.py:678-686,740-805): for forum topic messages, check parent group review
+  -- status; if the parent group has no conversation yet, emit a main-group placeholder message first,
+  -- and only auto-approve the topic when the parent group is already approved.
+  local topicApproved = false
+  if chat.type ~= "private" and effectiveTopicId > 0 and #parentConvKey > 0 then
+    local parentReview = nil
+    if reviewMod and type(reviewMod.status) == "function" then
+      local rOk, rStatus = pcall(reviewMod.status, parentConvKey)
+      if rOk and type(rStatus) == "string" and #rStatus > 0 then
+        parentReview = rStatus
+      end
+    end
+    if parentReview == nil and not groupMessagesEmitted[chatId] then
+      groupMessagesEmitted[chatId] = true
+      emitFn({
+        type = "message",
+        target = parentTarget,
+        conversationKey = parentConvKey,
+        kind = "group",
+        displayName = parentDisplayName,
+        providerMsgId = "group:" .. api.intToString(chatId),
+        senderId = sender.senderId,
+        senderHandle = sender.senderHandle,
+        senderName = sender.senderName,
+        senderType = sender.senderType,
+        body = #parentDisplayName > 0 and parentDisplayName or api.intToString(chatId),
+        replyToId = "",
+        editOfId = "",
+        editVersion = "",
+        mentionsAgent = true,
+        silent = false,
+        timestampMs = time.nowMs(),
+        meta = {
+          telegram_event_type = "group",
+          sender_kind = sender.senderType,
+        },
+      })
+    end
+    topicApproved = (parentReview == "approved")
+  end
+
   local replyToId = ""
   if api.isPlainObject(msg.reply_to_message) then
     replyToId = emitReplyBackfill(msg.reply_to_message, {
@@ -849,16 +987,17 @@ local function handleMessageUpdate(msg, isEdit)
       parentDisplayName = parentDisplayName,
       kind = kind,
       displayName = displayName,
+      approved = topicApproved,
     })
   end
 
-  local editVersion = 0
+  local editVersion = ""
   if isEdit then
     local v = tonumber(msg.edit_date) or tonumber(tsSec) or 1
     if v == 0 then
       v = 1
     end
-    editVersion = math.tointeger(v) or math.floor(v)
+    editVersion = api.intToString(math.tointeger(v) or math.floor(v))
   end
 
   local ev = {
@@ -890,11 +1029,15 @@ local function handleMessageUpdate(msg, isEdit)
       ev.parentDisplayName = parentDisplayName
     end
   end
+  if topicApproved then
+    ev.meta = { review = "approved" }
+  end
   emitFn(ev)
 end
 
 local function answerCallbackSafe(queryId, text, showAlert)
   if not client or not queryId or #queryId == 0 then
+    emitAudit("channel.approval.callback.answer_failed", {}, { kind = "channel_stopped", message = "channel stopped" })
     return
   end
   local ok, err = pcall(function()
@@ -908,6 +1051,7 @@ local function answerCallbackSafe(queryId, text, showAlert)
     client:call("answerCallbackQuery", payload, { timeoutMs = api.CALLBACK_TIMEOUT_MS })
   end)
   if not ok then
+    emitAudit("channel.approval.callback.answer_failed", {}, err)
     log.warn("telegram answerCallbackQuery failed", {
       error = client and client:redact(api.errorMessage(err)) or api.errorMessage(err),
     })
@@ -946,6 +1090,10 @@ local function closePromptMessage(entry, statusLabel, timeoutMs)
     }, { timeoutMs = timeoutMs })
   end)
   if not ok then
+    emitAudit("channel.approval.edit_failed", {
+      provider_thread_id = entry.target,
+      prompt_id = entry.promptId,
+    }, err)
     log.warn("telegram editMessageText cleanup failed", {
       promptId = entry.promptId,
       error = client and client:redact(api.errorMessage(err)) or api.errorMessage(err),
@@ -971,42 +1119,59 @@ local function clearPromptEntry(token)
   return entry
 end
 
+-- 0.3 parity (approval.py:292-303, 477-481, F120/F121): audit rejection and schedule callback ACK
+-- asynchronously on a background task so pollLoop never stalls waiting on Telegram network round-trips.
+local function rejectCallbackAsync(queryId, reason, text, showAlert, entry)
+  emitAudit("channel.approval.callback.rejected", {
+    reason = reason,
+    provider_thread_id = entry and entry.target or nil,
+  }, nil, "warn")
+  if queryId and #queryId > 0 then
+    task.fork(function()
+      answerCallbackSafe(queryId, text, showAlert)
+    end)
+  end
+end
+
 local function handleCallbackQuery(query)
   if not api.isPlainObject(query) or not emitFn then
     return
   end
   local queryId = (type(query.id) == "string" and #query.id > 0) and query.id or ""
   if queryId == "" then
+    emitAudit("channel.approval.callback.rejected", { reason = "invalid_callback_query_id" }, nil, "warn")
     return
   end
 
   local data = type(query.data) == "string" and query.data or ""
   if data:sub(1, 4) ~= "bcn:" then
+    emitAudit("channel.approval.callback.rejected", { reason = "unrecognized_callback_data" }, nil, "debug")
     return
   end
   local secondColon = data:find(":", 5, true)
   if not secondColon then
-    answerCallbackSafe(queryId, "Unknown action", false)
+    rejectCallbackAsync(queryId, "invalid_callback_data", "Unknown action", false, nil)
     return
   end
   local token = data:sub(5, secondColon - 1)
   local actionKey = data:sub(secondColon + 1)
   if token == "" or actionKey == "" then
-    answerCallbackSafe(queryId, "Unknown action", false)
+    rejectCallbackAsync(queryId, "invalid_callback_data", "Unknown action", false, nil)
     return
   end
 
   local entry = activePrompts[token]
   if not entry then
+    local reason = resolvedPromptTokens[token] ~= nil and "approval_callback_already_resolved" or "approval_callback_unknown_token"
     local replyText = resolvedPromptTokens[token] ~= nil and "Already decided" or "This prompt has expired."
-    answerCallbackSafe(queryId, replyText, false)
+    rejectCallbackAsync(queryId, reason, replyText, false, nil)
     return
   end
 
   local msg = query.message
   local sender = query.from
   if not api.isPlainObject(msg) or not api.isPlainObject(sender) then
-    answerCallbackSafe(queryId, "This prompt is no longer valid.", false)
+    rejectCallbackAsync(queryId, "approval_callback_route_mismatch", "This prompt is no longer valid.", false, entry)
     return
   end
 
@@ -1024,7 +1189,10 @@ local function handleCallbackQuery(query)
     or msgTopicId ~= expectedTopicId
     or (entry.messageId ~= nil and msgId ~= entry.messageId)
   then
-    answerCallbackSafe(queryId, "This prompt is no longer valid.", false)
+    local reason = (entry.messageId ~= nil and msgId ~= entry.messageId)
+      and "approval_callback_message_mismatch"
+      or "approval_callback_route_mismatch"
+    rejectCallbackAsync(queryId, reason, "This prompt is no longer valid.", false, entry)
     return
   end
   entry.messageId = math.tointeger(msgId) or msgId
@@ -1032,17 +1200,13 @@ local function handleCallbackQuery(query)
   -- Fail-closed actor verification: reject when allowedActorId is missing or mismatched.
   local responderId = api.isSafeInteger(sender.id) and api.intToString(sender.id) or ""
   if entry.allowedActorId == "" or responderId == "" or responderId ~= entry.allowedActorId then
-    task.fork(function()
-      answerCallbackSafe(queryId, "Only the requester can respond to this prompt.", true)
-    end)
+    rejectCallbackAsync(queryId, "approval_callback_sender_mismatch", "Only the requester can respond to this prompt.", true, entry)
     return
   end
 
   local action = entry.actionByKey[actionKey]
   if not action then
-    task.fork(function()
-      answerCallbackSafe(queryId, "Unknown action", false)
-    end)
+    rejectCallbackAsync(queryId, "unknown_action", "Unknown action", false, entry)
     return
   end
 
@@ -1071,8 +1235,8 @@ local function handleCallbackQuery(query)
   end)
 end
 
-local function clearTypingCooldowns()
-  lastTypingSentMs = {}
+local function clearTypingState()
+  typingInFlight = {}
 end
 
 local function pollLoop()
@@ -1110,6 +1274,7 @@ local function pollLoop()
       if hadPollError then
         hadPollError = false
         if emitFn and botIdentity and not stopping then
+          emitAudit("channel.connection.connected", { identity = botIdentity }, nil, "info")
           emitFn({
             type = "connected",
             identity = botIdentity,
@@ -1125,18 +1290,22 @@ local function pollLoop()
         local upd = updates[i]
         local updateId = upd.update_id
         if not api.isSafeInteger(updateId) or updateId < 0 then
+          emitAudit("channel.update.filtered", { update_id = nil, reason = "invalid_update_id" }, nil, "warn")
           log.warn("telegram update filtered: invalid update_id")
         else
           local hOk, hErr = pcall(function()
             if api.isPlainObject(upd.message) then
-              handleMessageUpdate(upd.message, false)
+              handleMessageUpdate(upd.message, false, updateId)
             elseif api.isPlainObject(upd.edited_message) then
-              handleMessageUpdate(upd.edited_message, true)
+              handleMessageUpdate(upd.edited_message, true, updateId)
             elseif api.isPlainObject(upd.callback_query) then
               handleCallbackQuery(upd.callback_query)
+            else
+              emitAudit("channel.update.filtered", { update_id = updateId, reason = "unsupported_update_type" }, nil, "debug")
             end
           end)
           if not hOk then
+            emitAudit("channel.update.filtered", { update_id = updateId, reason = "handler_error" }, hErr)
             log.warn("telegram update handler error", {
               updateId = updateId,
               error = client and client:redact(api.errorMessage(hErr)) or api.errorMessage(hErr),
@@ -1160,6 +1329,7 @@ local function pollLoop()
         or backoffMs
       backoffMs = math.min(backoffMs * 2, MAX_BACKOFF_MS)
       local safeErr = client and client:redact(api.errorMessage(err)) or api.errorMessage(err)
+      emitAudit("channel.connection.failed", { retry_in_ms = retryMs }, err)
       log.warn("telegram getUpdates error, retrying", {
         error = safeErr,
         retryMs = retryMs,
@@ -1168,6 +1338,7 @@ local function pollLoop()
         emitFn({
           type = "error",
           error = safeErr,
+          retryInMs = retryMs,
           timestampMs = time.nowMs(),
         })
       end
@@ -1199,6 +1370,7 @@ local function validateBotIdentity(me)
     id = api.intToString(id),
     name = #cleanUsername > 0 and (cleanUsername .. "(" .. firstName .. ")") or firstName,
     username = cleanUsername,
+    firstName = firstName,
   }
 end
 
@@ -1211,14 +1383,8 @@ local function connect(_ctx, config, emit)
   end
   secrets.register(token)
 
-  local apiBase = (type(cfg.apiBase) == "string" and #cfg.apiBase > 0) and cfg.apiBase or "https://api.telegram.org"
+  local apiBase = "https://api.telegram.org"
   pollTimeoutSec = DEFAULT_POLL_TIMEOUT_SEC
-  if not api.isNull(cfg.pollTimeoutSec) then
-    local reqTimeout = tonumber(cfg.pollTimeoutSec)
-    if api.isFiniteNumber(reqTimeout) and reqTimeout >= 1 and reqTimeout <= 50 then
-      pollTimeoutSec = math.floor(reqTimeout)
-    end
-  end
 
   client = api.newClient(token, apiBase)
   emitFn = emit
@@ -1230,7 +1396,8 @@ local function connect(_ctx, config, emit)
   promptTokensById = {}
   resolvedPromptTokens = {}
   resolvedTokenOrder = {}
-  clearTypingCooldowns()
+  groupMessagesEmitted = {}
+  clearTypingState()
 
   local deadlineMs = timers.nowMs() + STARTUP_TIMEOUT_MS
   local backoffMs = 1000
@@ -1246,11 +1413,13 @@ local function connect(_ctx, config, emit)
         error("telegram: startup deadline expired")
       end
 
+      -- 0.3 parity (channel.py:215-239, F118): pass full remaining startup budget to getMe and
+      -- retry ALL TelegramApiError (including 401) and transport errors with exponential backoff.
       local currentAbort = api.newAbortSignal()
       connectAbort = currentAbort
       local callOk, resOrErr = pcall(function()
         return client:call("getMe", {}, {
-          timeoutMs = math.min(remainingMs, 30000),
+          timeoutMs = remainingMs,
           signal = currentAbort,
         })
       end)
@@ -1267,8 +1436,11 @@ local function connect(_ctx, config, emit)
         error("telegram: disconnected during startup")
       end
       local safeErr = client:redact(api.errorMessage(resOrErr))
-      -- Fail fast on permanent authentication failures (401 Unauthorized) instead of retrying for 60s.
-      if api.isApiError(resOrErr) and (resOrErr.errorCode == 401 or resOrErr.status == 401) then
+      local delayMs = (api.isApiError(resOrErr) and resOrErr.retryAfter ~= nil and resOrErr.retryAfter > 0)
+        and (resOrErr.retryAfter * 1000)
+        or backoffMs
+      if timers.nowMs() + delayMs >= deadlineMs then
+        emitAudit("channel.connection.failed", { retry_in_ms = nil }, resOrErr)
         if emitFn then
           emitFn({
             type = "error",
@@ -1278,20 +1450,15 @@ local function connect(_ctx, config, emit)
         end
         error(safeErr)
       end
-      local delayMs = (api.isApiError(resOrErr) and resOrErr.retryAfter ~= nil and resOrErr.retryAfter > 0)
-        and (resOrErr.retryAfter * 1000)
-        or backoffMs
       backoffMs = math.min(backoffMs * 2, MAX_BACKOFF_MS)
-
+      emitAudit("channel.connection.failed", { retry_in_ms = delayMs }, resOrErr)
       if emitFn then
         emitFn({
           type = "error",
           error = safeErr,
+          retryInMs = delayMs,
           timestampMs = time.nowMs(),
         })
-      end
-      if timers.nowMs() + delayMs >= deadlineMs then
-        error(safeErr)
       end
       log.warn("telegram getMe failed, retrying", { error = safeErr, retryMs = delayMs })
       interruptibleSleep(delayMs)
@@ -1307,6 +1474,7 @@ local function connect(_ctx, config, emit)
     error(api.errorMessage(err))
   end
 
+  emitAudit("channel.connection.connected", { identity = botIdentity }, nil, "info")
   emit({
     type = "connected",
     identity = botIdentity,
@@ -1346,7 +1514,8 @@ local function disconnect()
     activeSleepTimer = nil
   end
 
-  clearTypingCooldowns()
+  clearTypingState()
+  groupMessagesEmitted = {}
 
   -- Clean up all active prompts by clearing their inline keyboards and appending status text.
   local pendingEntries = {}
@@ -1383,16 +1552,37 @@ local function disconnect()
   botIdentity = nil
 end
 
-local TERMINAL_TURN_EVENTS = {
-  turn_completed = true,
-  turn_failed = true,
-  turn_cancelled = true,
+-- 0.3 parity (channel.py:320-346, F119): trigger sendChatAction("typing") ONLY on the exact 0.3
+-- activity allowlist, deduplicating strictly by per-target in-flight request (no fixed 4s cooldown).
+local TYPING_TRIGGER_EVENTS = {
+  content_delta = true,
+  text_delta = true,
+  thought_delta = true,
+  context_compaction_started = true,
+  context_compaction_completed = true,
+  compaction_started = true,
+  compaction_completed = true,
+  tool_started = true,
+  tool_call_started = true,
+  tool_completed = true,
+  tool_call_completed = true,
+  tool_failed = true,
+  tool_call_failed = true,
+  tool_text_delta = true,
+  tool_call_text_delta = true,
+  tool_patch_updated = true,
+  tool_call_patch_updated = true,
+  tool_interaction = true,
+  tool_call_interaction = true,
+  usage_updated = true,
 }
 
--- Event-driven turn indicator (0.3 CHANNEL_TURN parity): emits sendChatAction("typing")
--- asynchronously on non-terminal turn activity with a 4s per-target cooldown and no background loop.
 local function onTurnEvent(event)
   if type(event) ~= "table" or not client or stopping then
+    return
+  end
+  local evType = api.trim(event.type):lower()
+  if not TYPING_TRIGGER_EVENTS[evType] then
     return
   end
   local target = api.trim(event.target)
@@ -1406,35 +1596,32 @@ local function onTurnEvent(event)
   if not ok then
     return
   end
-  local evType = api.trim(event.type):lower()
-  if TERMINAL_TURN_EVENTS[evType] then
-    lastTypingSentMs[targetKey] = nil
+  if typingInFlight[targetKey] then
     return
   end
-
-  local now = timers.nowMs()
-  local prev = lastTypingSentMs[targetKey]
-  if prev ~= nil and (now - prev) < TYPING_COOLDOWN_MS then
-    return
-  end
-  lastTypingSentMs[targetKey] = now
+  typingInFlight[targetKey] = true
 
   local activeClient = client
   task.fork(function()
-    if stopping or client ~= activeClient or not activeClient then
-      return
-    end
-    local payload = {
-      chat_id = parsed.chatId,
-      action = "typing",
-    }
-    if parsed.topicId then
-      payload.message_thread_id = parsed.topicId
-    end
     local sendOk, sendErr = pcall(function()
+      if stopping or client ~= activeClient or not activeClient then
+        return
+      end
+      local payload = {
+        chat_id = parsed.chatId,
+        action = "typing",
+      }
+      if parsed.topicId then
+        payload.message_thread_id = parsed.topicId
+      end
       activeClient:call("sendChatAction", payload, { timeoutMs = api.TYPING_TIMEOUT_MS })
     end)
+    typingInFlight[targetKey] = nil
     if not sendOk then
+      emitAudit("channel.typing.failed", {
+        provider_thread_id = targetKey,
+        target_kind = parsed.kind,
+      }, sendErr)
       log.warn("telegram sendChatAction failed", {
         target = target,
         error = activeClient:redact(api.errorMessage(sendErr)),
@@ -1569,11 +1756,12 @@ local function promptInteraction(prompt)
     basePayload.message_thread_id = parsed.topicId
   end
   if (not api.isNull(prompt.replyToId)) and api.trim(prompt.replyToId) ~= "" then
-    local rOk, replyId = pcall(api.parsePositiveIntId, prompt.replyToId, "replyToId")
-    if rOk then
+    -- 0.3 parity (approval.py:206-207, F123): reject invalid non-positive replyToId instead of swallowing it,
+    -- and pass only message_id (no allow_sending_without_reply).
+    local replyId = outbound.parseReplyToId(prompt.replyToId)
+    if replyId ~= nil then
       basePayload.reply_parameters = {
         message_id = replyId,
-        allow_sending_without_reply = true,
       }
     end
   end
@@ -1780,6 +1968,7 @@ end
 return {
   connect = connect,
   send = send,
+  downloadAttachment = downloadAttachment,
   disconnect = disconnect,
   onTurnEvent = onTurnEvent,
   promptInteraction = promptInteraction,

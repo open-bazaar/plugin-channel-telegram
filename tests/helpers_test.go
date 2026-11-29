@@ -98,20 +98,14 @@ func copyFixtureAttachment(t *testing.T, homeDir, agentID string) []byte {
 	return raw
 }
 
-func writeTelegramConfig(t *testing.T, homeDir, agentID, apiBase, token, tokenEnv string, pollTimeoutSec int) {
+func writeTelegramConfig(t *testing.T, homeDir, agentID, token, tokenEnv string) {
 	t.Helper()
 	opts := map[string]any{}
-	if apiBase != "" {
-		opts["apiBase"] = apiBase
-	}
 	if token != "" {
 		opts["token"] = token
 	}
 	if tokenEnv != "" {
 		opts["tokenEnv"] = tokenEnv
-	}
-	if pollTimeoutSec > 0 {
-		opts["pollTimeoutSec"] = pollTimeoutSec
 	}
 	if err := bcnacceptance.WriteChannelNodeConfig(homeDir, agentID, "Telegram Test", "channel-telegram", opts); err != nil {
 		t.Fatal(err)
