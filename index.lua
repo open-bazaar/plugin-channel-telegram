@@ -25,7 +25,7 @@ local KV_TOPIC_PREFIX = "tg:topic:"
 local DEFAULT_POLL_TIMEOUT_SEC = 50
 local STARTUP_TIMEOUT_MS = 60000
 local MAX_BACKOFF_MS = 30000
-local TYPING_REFRESH_MS = 4000
+local TYPING_COOLDOWN_MS = 4000
 local DISCONNECT_EDIT_TIMEOUT_MS = 3000
 local RESOLVED_TOKEN_LIMIT = 256
 local MAX_RICH_BLOCKS = 500
@@ -64,8 +64,8 @@ local promptTokensById = {} -- promptId -> token
 local resolvedPromptTokens = {} -- token -> status label
 local resolvedTokenOrder = {} -- FIFO order list bounded at RESOLVED_TOKEN_LIMIT
 
--- Per-target typing refresh loops.
-local typingLoops = {} -- targetKey -> { cancelled, timer }
+-- Event-driven typing cooldown per target (0.3 turn_events parity).
+local lastTypingSentMs = {} -- targetKey -> monotonic ms
 
 local function interruptibleSleep(ms)
   if stopping then
@@ -564,6 +564,29 @@ local function collectAttachmentSources(msg)
   return sources
 end
 
+local function classifyAttachmentErrorKind(err)
+  if api.isApiError(err) then
+    return "TelegramApiError"
+  end
+  if api.isTransportError(err) then
+    if err.timedOut then
+      return "TimeoutError"
+    end
+    if err.aborted then
+      return "AbortError"
+    end
+    return type(err.errorType) == "string" and #err.errorType > 0 and err.errorType or "NetworkError"
+  end
+  local msg = api.errorMessage(err):lower()
+  if msg:find("timeout", 1, true) or msg:find("deadline", 1, true) or msg:find("timed out", 1, true) then
+    return "TimeoutError"
+  end
+  if msg:find("too large", 1, true) or msg:find("exceed", 1, true) then
+    return "SizeLimitError"
+  end
+  return "DownloadError"
+end
+
 local function materializeAttachments(sources)
   local out = api.jsonArray({})
   if #sources == 0 then
@@ -576,7 +599,7 @@ local function materializeAttachments(sources)
         filename = item.filename,
         contentType = item.contentType or "",
         status = "failed",
-        errorReason = "attachments permission not granted",
+        errorReason = "telegram_attachment_failed:PermissionError",
       }
     else
       local ok, metaOrErr = pcall(function()
@@ -605,6 +628,7 @@ local function materializeAttachments(sources)
         }
       else
         local reason = client and client:redact(api.errorMessage(metaOrErr)) or api.errorMessage(metaOrErr)
+        local sanitizedReason = "telegram_attachment_failed:" .. classifyAttachmentErrorKind(metaOrErr)
         log.warn("telegram attachment download failed", {
           fileId = item.fileId,
           filename = item.filename,
@@ -614,7 +638,7 @@ local function materializeAttachments(sources)
           filename = item.filename,
           contentType = item.contentType or "",
           status = "failed",
-          errorReason = reason,
+          errorReason = sanitizedReason,
         }
       end
     end
@@ -635,7 +659,8 @@ local function filterPlainObjects(list)
   return out
 end
 
-local function extractInboundContent(msg)
+local function extractInboundContent(msg, opts)
+  opts = type(opts) == "table" and opts or {}
   local body = nil
   local entities = {}
 
@@ -661,10 +686,13 @@ local function extractInboundContent(msg)
   end
 
   local sources = collectAttachmentSources(msg)
-  local attachments = materializeAttachments(sources)
+  local attList = api.jsonArray({})
+  if not opts.skipAttachments then
+    attList = materializeAttachments(sources)
+  end
 
   if body == nil then
-    if #attachments == 0 then
+    if #attList == 0 then
       return nil
     end
     body = ""
@@ -674,7 +702,7 @@ local function extractInboundContent(msg)
     body = body,
     entities = entities,
     richMentionsAgent = richMentionsAgent,
-    attachments = attachments,
+    attachments = attList,
   }
 end
 
@@ -693,7 +721,8 @@ local function emitReplyBackfill(reply, ctx)
 
   cacheSenderHandle(reply)
 
-  local content = extractInboundContent(reply)
+  -- 0.3 parity: never re-download quoted parent media on every reply.
+  local content = extractInboundContent(reply, { skipAttachments = true })
   if not content then
     return api.intToString(replyMsgId)
   end
@@ -777,7 +806,8 @@ local function handleMessageUpdate(msg, isEdit)
   local topicName = resolveTopicName(msg, chatId, topicId)
   cacheSenderHandle(msg)
 
-  local content = extractInboundContent(msg)
+  -- 0.3 parity: edited messages update text/caption without re-downloading media.
+  local content = extractInboundContent(msg, { skipAttachments = isEdit == true })
   if not content then
     return
   end
@@ -1039,29 +1069,8 @@ local function handleCallbackQuery(query)
   end)
 end
 
-local function stopTypingTarget(key)
-  local state = typingLoops[key]
-  if not state then
-    return
-  end
-  state.cancelled = true
-  if state.timer then
-    pcall(function()
-      state.timer:cancel()
-    end)
-    state.timer = nil
-  end
-  typingLoops[key] = nil
-end
-
-local function stopAllTyping()
-  local keys = {}
-  for key in pairs(typingLoops) do
-    keys[#keys + 1] = key
-  end
-  for i = 1, #keys do
-    stopTypingTarget(keys[i])
-  end
+local function clearTypingCooldowns()
+  lastTypingSentMs = {}
 end
 
 local function pollLoop()
@@ -1232,7 +1241,7 @@ local function connect(_ctx, config, emit)
   promptTokensById = {}
   resolvedPromptTokens = {}
   resolvedTokenOrder = {}
-  stopAllTyping()
+  clearTypingCooldowns()
 
   local deadlineMs = timers.nowMs() + STARTUP_TIMEOUT_MS
   local backoffMs = 1000
@@ -1269,6 +1278,17 @@ local function connect(_ctx, config, emit)
         error("telegram: disconnected during startup")
       end
       local safeErr = client:redact(api.errorMessage(resOrErr))
+      -- Fail fast on permanent authentication failures (401 Unauthorized) instead of retrying for 60s.
+      if api.isApiError(resOrErr) and (resOrErr.errorCode == 401 or resOrErr.status == 401) then
+        if emitFn then
+          emitFn({
+            type = "error",
+            error = safeErr,
+            timestampMs = time.nowMs(),
+          })
+        end
+        error(safeErr)
+      end
       local delayMs = (api.isApiError(resOrErr) and resOrErr.retryAfter ~= nil and resOrErr.retryAfter > 0)
         and (resOrErr.retryAfter * 1000)
         or backoffMs
@@ -1306,9 +1326,10 @@ local function connect(_ctx, config, emit)
   task.fork(pollLoop)
 end
 
-local function send(request)
+local function send(request, onDelivery)
   return outbound.sendOutbound(client, request, {
     botId = botIdentity and botIdentity.id or "",
+    onDelivery = onDelivery,
     isStopping = function()
       return stopping
     end,
@@ -1336,7 +1357,7 @@ local function disconnect()
     activeSleepTimer = nil
   end
 
-  stopAllTyping()
+  clearTypingCooldowns()
 
   -- Clean up all active prompts by clearing their inline keyboards and appending status text.
   local pendingEntries = {}
@@ -1373,8 +1394,20 @@ local function disconnect()
   botIdentity = nil
 end
 
-local function setTyping(target, active)
-  if api.isNull(target) or target == "" then
+local TERMINAL_TURN_EVENTS = {
+  turn_completed = true,
+  turn_failed = true,
+  turn_cancelled = true,
+}
+
+-- Event-driven turn indicator (0.3 CHANNEL_TURN parity): emits sendChatAction("typing")
+-- asynchronously on non-terminal turn activity with a 4s per-target cooldown and no background loop.
+local function onTurnEvent(event)
+  if type(event) ~= "table" or not client or stopping then
+    return
+  end
+  local target = api.trim(event.target)
+  if target == "" then
     return
   end
   local ok, parsed, targetKey = pcall(function()
@@ -1384,23 +1417,22 @@ local function setTyping(target, active)
   if not ok then
     return
   end
-
-  if not active then
-    stopTypingTarget(targetKey)
-    return
-  end
-  if not client or stopping then
-    return
-  end
-  if typingLoops[targetKey] then
+  local evType = api.trim(event.type):lower()
+  if TERMINAL_TURN_EVENTS[evType] then
+    lastTypingSentMs[targetKey] = nil
     return
   end
 
-  local state = { cancelled = false, timer = nil }
-  typingLoops[targetKey] = state
+  local now = timers.nowMs()
+  local prev = lastTypingSentMs[targetKey]
+  if prev ~= nil and (now - prev) < TYPING_COOLDOWN_MS then
+    return
+  end
+  lastTypingSentMs[targetKey] = now
 
-  local function sendOnce()
-    if not client or stopping or state.cancelled then
+  local activeClient = client
+  task.fork(function()
+    if stopping or client ~= activeClient or not activeClient then
       return
     end
     local payload = {
@@ -1411,43 +1443,48 @@ local function setTyping(target, active)
       payload.message_thread_id = parsed.topicId
     end
     local sendOk, sendErr = pcall(function()
-      client:call("sendChatAction", payload, { timeoutMs = api.TYPING_TIMEOUT_MS })
+      activeClient:call("sendChatAction", payload, { timeoutMs = api.TYPING_TIMEOUT_MS })
     end)
     if not sendOk then
       log.warn("telegram sendChatAction failed", {
-        target = tostring(target),
-        error = client and client:redact(api.errorMessage(sendErr)) or api.errorMessage(sendErr),
+        target = target,
+        error = activeClient:redact(api.errorMessage(sendErr)),
       })
     end
-  end
-
-  sendOnce()
-  if stopping or state.cancelled or not client then
-    if typingLoops[targetKey] == state then
-      typingLoops[targetKey] = nil
-    end
-    return
-  end
-
-  task.fork(function()
-    while (not stopping) and (not state.cancelled) and client do
-      local timer <close> = timers.create(TYPING_REFRESH_MS)
-      state.timer = timer
-      local waitOk = pcall(function()
-        timer:wait()
-      end)
-      if state.timer == timer then
-        state.timer = nil
-      end
-      if (not waitOk) or stopping or state.cancelled or not client then
-        break
-      end
-      sendOnce()
-    end
-    if typingLoops[targetKey] == state then
-      typingLoops[targetKey] = nil
-    end
   end)
+end
+
+-- Dynamic Markdown code fence strictly longer than any backtick run in text
+-- (0.3 approval.py:539-577 parity so shell commands render verbatim without Markdown mangling).
+local function markdownFence(text)
+  local maxRun = 2
+  for run in tostring(text or ""):gmatch("`+") do
+    if #run > maxRun then
+      maxRun = #run
+    end
+  end
+  return string.rep("`", maxRun + 1)
+end
+
+local CANCEL_REASON_LABELS = {
+  turn_ended = "Turn ended",
+  timeout = "Timed out",
+  session_closed = "Session closed",
+  channel_stopped = "Channel disconnected",
+  cancelled = "Cancelled",
+  canceled = "Cancelled",
+}
+
+local function formatCancelLabel(reason)
+  local raw = api.trim(reason)
+  if raw == "" then
+    return "Cancelled"
+  end
+  local mapped = CANCEL_REASON_LABELS[raw:lower()]
+  if mapped then
+    return mapped
+  end
+  return "Cancelled: " .. raw
 end
 
 local function promptInteraction(prompt)
@@ -1512,13 +1549,14 @@ local function promptInteraction(prompt)
 
   local rawTitle = api.trim(prompt.title)
   local rawBody = api.trim(prompt.body)
-  local clippedBody = #rawBody > 28000 and (rawBody:sub(1, 27990) .. "…") or rawBody
+  local clippedBody = #rawBody > 28000 and (api.utf16Slice(rawBody, 27990) .. "…") or rawBody
   local mdParts = {}
   if rawTitle ~= "" then
     mdParts[#mdParts + 1] = "## " .. rawTitle
   end
   if clippedBody ~= "" then
-    mdParts[#mdParts + 1] = clippedBody
+    local fence = markdownFence(clippedBody)
+    mdParts[#mdParts + 1] = fence .. "\n" .. clippedBody .. "\n" .. fence
   end
   local baseMarkdown = #mdParts > 0 and table.concat(mdParts, "\n\n") or "## Confirmation required"
 
@@ -1631,7 +1669,7 @@ local function cancelInteraction(promptId, reason)
   if not entry then
     return
   end
-  local label = (not api.isNull(reason) and tostring(reason) ~= "") and ("Cancelled: " .. tostring(reason)) or "Cancelled"
+  local label = formatCancelLabel(reason)
   rememberResolvedToken(token, label)
   closePromptMessage(entry, label)
 end
@@ -1742,7 +1780,7 @@ return {
   connect = connect,
   send = send,
   disconnect = disconnect,
-  setTyping = setTyping,
+  onTurnEvent = onTurnEvent,
   promptInteraction = promptInteraction,
   cancelInteraction = cancelInteraction,
   resolveDM = resolveDM,

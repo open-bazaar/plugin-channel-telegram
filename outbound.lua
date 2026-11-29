@@ -15,7 +15,6 @@ local markdown = require("./markdown")
 local M = {}
 
 M.MAX_UPLOAD_BYTES = 50 * 1024 * 1024 -- 50 MiB Telegram Bot API limit
-M.MAX_PHOTO_BYTES = 10 * 1024 * 1024 -- 10 MiB Telegram sendPhoto limit
 M.MAX_RICH_MARKDOWN_BYTES = 32768 -- 32 KiB Bot API 10.1 sendRichMessage limit
 M.MAX_RICH_BLOCKS = 500
 M.MAX_SEND_ATTEMPTS = 3
@@ -320,15 +319,11 @@ function M.isRichMarkdownRejection(err)
     or desc:find("parse error", 1, true) ~= nil
     or desc:find("markdown", 1, true) ~= nil
     or desc:find("message entity", 1, true) ~= nil
-    or desc:find("rich message entity", 1, true) ~= nil
+    or desc:find("rich message", 1, true) ~= nil
+    or desc:find("rich_message", 1, true) ~= nil
+    or desc:find("too many", 1, true) ~= nil
+    or desc:find("block", 1, true) ~= nil
 end
-
-local PHOTO_MIME_TYPES = {
-  ["image/jpeg"] = true,
-  ["image/jpg"] = true,
-  ["image/png"] = true,
-  ["image/webp"] = true,
-}
 
 function M.parseReplyToId(value)
   if api.isNull(value) then
@@ -351,6 +346,8 @@ local function computeRetryDelayMs(attempt, retryAfterSec)
   return math.min(M.RETRY_MAX_MS, math.max(M.RETRY_MIN_MS, base + jitter))
 end
 
+-- 0.3 parity (sending.py / contrib-telegram): only retry definitive not-sent rate limits (429)
+-- on non-idempotent outbound sends; NEVER retry 5xx because the server may have accepted the message.
 local function isRetryableApiError(err)
   if not api.isApiError(err) then
     return false
@@ -361,10 +358,11 @@ local function isRetryableApiError(err)
   if err.errorCode == 429 or err.status == 429 then
     return true
   end
-  if type(err.status) == "number" and err.status >= 500 and err.status < 600 then
-    return true
-  end
   return false
+end
+
+local function isUncertainApiError(err)
+  return api.isApiError(err) and type(err.status) == "number" and err.status >= 500 and err.status < 600
 end
 
 local function runWithRetries(fn, isStopping)
@@ -492,121 +490,189 @@ end
 
 function M.sendOutbound(client, request, opts)
   if not client then
-    error("telegram: not connected")
+    return {
+      status = "failed",
+      retryable = false,
+      error = "telegram: not connected",
+    }
   end
   opts = opts or {}
   local isStopping = opts.isStopping or function()
     return false
   end
+  local onDelivery = type(opts.onDelivery) == "function" and opts.onDelivery or nil
   request = type(request) == "table" and request or {}
 
-  local parsed = api.parseTarget(request.target)
+  local parseOk, parsed = pcall(api.parseTarget, request.target)
+  if not parseOk then
+    return {
+      status = "failed",
+      retryable = false,
+      error = client:redact(api.errorMessage(parsed)),
+    }
+  end
   local expectedBotId = api.trim(opts.botId)
   if parsed.botId and parsed.botId ~= "" and expectedBotId ~= "" and parsed.botId ~= expectedBotId then
-    error("telegram: outbound route belongs to another bot")
+    return {
+      status = "failed",
+      retryable = false,
+      error = "telegram: outbound route belongs to another bot",
+    }
   end
-  local replyTo = M.parseReplyToId(request.replyToId)
+  local replyOk, replyTo = pcall(M.parseReplyToId, request.replyToId)
+  if not replyOk then
+    return {
+      status = "failed",
+      retryable = false,
+      error = client:redact(api.errorMessage(replyTo)),
+    }
+  end
   local body = api.isNull(request.body) and "" or tostring(request.body)
   local chunks = M.splitRichMarkdown(body)
   local attIds = api.isArray(request.attachmentIds) and request.attachmentIds or {}
-  local preparedAtts = preflightAttachments(attIds)
+  local attPaths = api.isArray(request.attachmentPaths) and request.attachmentPaths or {}
+  local prepOk, preparedAtts = pcall(preflightAttachments, attIds)
+  if not prepOk then
+    return {
+      status = "failed",
+      retryable = false,
+      error = client:redact(api.errorMessage(preparedAtts)),
+    }
+  end
 
+  -- 0.3 parity (sending.py:111-116): empty send fails cleanly instead of reporting sent.
+  if #chunks == 0 and #preparedAtts == 0 then
+    return {
+      status = "failed",
+      retryable = false,
+      error = "telegram: empty outbound message",
+    }
+  end
+
+  local resumeFrom = tonumber(request.resumeFromIndex) or 0
+  if resumeFrom < 0 then
+    resumeFrom = 0
+  end
   local sentIds = api.jsonArray({})
+  local failedPartIdx = 0
+
+  local function emitDeliveredPart(part)
+    if not onDelivery then
+      return
+    end
+    local cbOk, cbErr = pcall(onDelivery, part)
+    if not cbOk then
+      error({ __deliveryCallbackErr = true, err = cbErr })
+    end
+  end
 
   local ok, resultOrErr = pcall(function()
     -- 1. Send Bot API 10.1 native Markdown rich messages (32 KiB / 500 blocks, automatic plain blocks fallback on 400).
     for i = 1, #chunks do
-      local chunkMd = chunks[i]
-      local basePayload = {
-        chat_id = parsed.chatId,
-      }
-      if parsed.topicId then
-        basePayload.message_thread_id = parsed.topicId
-      end
-      if i == 1 and replyTo ~= nil then
-        basePayload.reply_parameters = {
-          message_id = replyTo,
-          allow_sending_without_reply = true,
+      local partIdx = i - 1
+      if partIdx >= resumeFrom then
+        failedPartIdx = partIdx
+        local chunkMd = chunks[i]
+        local basePayload = {
+          chat_id = parsed.chatId,
         }
-      end
-
-      local usePlainBlocks = false
-      local res = runWithRetries(function()
-        if usePlainBlocks then
-          local payload = shallowCopy(basePayload)
-          payload.rich_message = M.plainRichMessage(chunkMd)
-          return client:call("sendRichMessage", payload, { timeoutMs = api.API_TIMEOUT_MS })
+        if parsed.topicId then
+          basePayload.message_thread_id = parsed.topicId
         end
-        local richPayload = shallowCopy(basePayload)
-        richPayload.rich_message = { markdown = chunkMd }
-        local sendOk, sendRes = pcall(function()
-          return client:call("sendRichMessage", richPayload, { timeoutMs = api.API_TIMEOUT_MS })
-        end)
-        if sendOk then
-          return sendRes
+        if i == 1 and replyTo ~= nil then
+          basePayload.reply_parameters = {
+            message_id = replyTo,
+            allow_sending_without_reply = true,
+          }
         end
-        if not M.isRichMarkdownRejection(sendRes) then
-          error(sendRes)
+
+        local usePlainBlocks = false
+        local res = runWithRetries(function()
+          if usePlainBlocks then
+            local payload = shallowCopy(basePayload)
+            payload.rich_message = M.plainRichMessage(chunkMd)
+            return client:call("sendRichMessage", payload, { timeoutMs = api.API_TIMEOUT_MS })
+          end
+          local richPayload = shallowCopy(basePayload)
+          richPayload.rich_message = { markdown = chunkMd }
+          local sendOk, sendRes = pcall(function()
+            return client:call("sendRichMessage", richPayload, { timeoutMs = api.API_TIMEOUT_MS })
+          end)
+          if sendOk then
+            return sendRes
+          end
+          if not M.isRichMarkdownRejection(sendRes) then
+            error(sendRes)
+          end
+          usePlainBlocks = true
+          local plainPayload = shallowCopy(basePayload)
+          plainPayload.rich_message = M.plainRichMessage(chunkMd)
+          return client:call("sendRichMessage", plainPayload, { timeoutMs = api.API_TIMEOUT_MS })
+        end, isStopping)
+
+        local messageId = extractValidMessageId(res)
+        if not messageId then
+          return {
+            status = "unknown",
+            ids = sentIds,
+            error = "telegram: sendRichMessage acknowledgement omitted valid message_id",
+          }
         end
-        usePlainBlocks = true
-        local plainPayload = shallowCopy(basePayload)
-        plainPayload.rich_message = M.plainRichMessage(chunkMd)
-        return client:call("sendRichMessage", plainPayload, { timeoutMs = api.API_TIMEOUT_MS })
-      end, isStopping)
-
-      local messageId = extractValidMessageId(res)
-      if not messageId then
-        return {
-          status = "unknown",
-          ids = sentIds,
-          error = "telegram: sendRichMessage acknowledgement omitted valid message_id",
-        }
-      end
-      sentIds[#sentIds + 1] = messageId
-    end
-
-    -- 2. Send attachments (sendPhoto for eligible raster images <= 10 MiB with automatic fallback to sendDocument on 400).
-    for i = 1, #preparedAtts do
-      local att = preparedAtts[i]
-      local fields = {
-        chat_id = tostring(parsed.chatId),
-      }
-      if parsed.topicId then
-        fields.message_thread_id = api.intToString(parsed.topicId)
-      end
-      if #chunks == 0 and i == 1 and replyTo ~= nil then
-        fields.reply_parameters = json.encode({
-          message_id = replyTo,
-          allow_sending_without_reply = true,
+        sentIds[#sentIds + 1] = messageId
+        emitDeliveredPart({
+          index = partIdx,
+          id = messageId,
+          status = "sent",
+          providerMsgId = messageId,
+          body = chunkMd,
         })
       end
+    end
 
-      local tryPhoto = PHOTO_MIME_TYPES[att.contentType:lower()] == true and att.size <= M.MAX_PHOTO_BYTES
-      local fallbackToDocument = not tryPhoto
-
-      local messageId = runWithRetries(function()
-        if not fallbackToDocument then
-          local photoOk, photoRes = pcall(uploadAttachmentMethod, client, "sendPhoto", "photo", att, fields)
-          if photoOk then
-            return photoRes
-          end
-          if api.isApiError(photoRes) and (photoRes.errorCode == 400 or photoRes.status == 400) then
-            fallbackToDocument = true
-            return uploadAttachmentMethod(client, "sendDocument", "document", att, fields)
-          end
-          error(photoRes)
-        end
-        return uploadAttachmentMethod(client, "sendDocument", "document", att, fields)
-      end, isStopping)
-
-      if not messageId then
-        return {
-          status = "unknown",
-          ids = sentIds,
-          error = "telegram: attachment send acknowledgement omitted valid message_id",
+    -- 2. Send all attachments (including images) losslessly via sendDocument (0.3 I14 parity).
+    for i = 1, #preparedAtts do
+      local partIdx = #chunks + i - 1
+      if partIdx >= resumeFrom then
+        failedPartIdx = partIdx
+        local att = preparedAtts[i]
+        local fields = {
+          chat_id = tostring(parsed.chatId),
         }
+        if parsed.topicId then
+          fields.message_thread_id = api.intToString(parsed.topicId)
+        end
+        if #chunks == 0 and i == 1 and replyTo ~= nil then
+          fields.reply_parameters = json.encode({
+            message_id = replyTo,
+            allow_sending_without_reply = true,
+          })
+        end
+
+        local messageId = runWithRetries(function()
+          return uploadAttachmentMethod(client, "sendDocument", "document", att, fields)
+        end, isStopping)
+
+        if not messageId then
+          return {
+            status = "unknown",
+            ids = sentIds,
+            error = "telegram: attachment send acknowledgement omitted valid message_id",
+          }
+        end
+        sentIds[#sentIds + 1] = messageId
+        local deliveredPaths = nil
+        if type(attPaths[i]) == "string" and #attPaths[i] > 0 then
+          deliveredPaths = api.jsonArray({ attPaths[i] })
+        end
+        emitDeliveredPart({
+          index = partIdx,
+          id = messageId,
+          status = "sent",
+          providerMsgId = messageId,
+          body = "",
+          attachmentPaths = deliveredPaths,
+        })
       end
-      sentIds[#sentIds + 1] = messageId
     end
 
     return {
@@ -620,22 +686,46 @@ function M.sendOutbound(client, request, opts)
   end
 
   local err = resultOrErr
+  if type(err) == "table" and err.__deliveryCallbackErr then
+    error(err.err)
+  end
+
   local safeErr = client:redact(api.errorMessage(err))
-  if api.isTransportError(err) and err.ambiguous then
+  if (api.isTransportError(err) and err.ambiguous) or isUncertainApiError(err) then
     return {
       status = "unknown",
       ids = sentIds,
       error = safeErr,
     }
   end
-  if #sentIds > 0 then
-    return {
+  local retryable = isRetryableApiError(err)
+  local retryAfterMs = (api.isApiError(err) and api.isFiniteNumber(err.retryAfter) and err.retryAfter > 0)
+    and math.ceil(err.retryAfter * 1000)
+    or nil
+  if #sentIds > 0 or resumeFrom > 0 then
+    local partialRes = {
       status = "partial",
       ids = sentIds,
       error = safeErr,
     }
+    if retryable and failedPartIdx > 0 then
+      partialRes.retryable = true
+      partialRes.nextPartIndex = failedPartIdx
+      if retryAfterMs then
+        partialRes.retryAfterMs = retryAfterMs
+      end
+    end
+    return partialRes
   end
-  error(safeErr)
+  local failRes = {
+    status = "failed",
+    retryable = retryable,
+    error = safeErr,
+  }
+  if retryAfterMs then
+    failRes.retryAfterMs = retryAfterMs
+  end
+  return failRes
 end
 
 return M

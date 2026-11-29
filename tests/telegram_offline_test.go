@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -53,20 +54,25 @@ type mockTelegramSent struct {
 	Filename        string
 	DocumentBytes   []byte
 	MessageID       int64
+	ReplyMarkup     map[string]any
 }
 
 type mockTelegramServer struct {
 	token string
 	srv   *httptest.Server
 
-	mu            sync.Mutex
-	nextUpdateID  int64
-	nextMessageID int64
-	updates       []map[string]any
-	updateNotify  chan struct{}
-	sent          []mockTelegramSent
-	files         map[string][]byte
-	inject409Once bool
+	mu                sync.Mutex
+	nextUpdateID      int64
+	nextMessageID     int64
+	updates           []map[string]any
+	updateNotify      chan struct{}
+	sent              []mockTelegramSent
+	edited            []mockTelegramSent
+	chatActions       []string
+	getFileCalls      []string
+	answeredCallbacks []map[string]any
+	files             map[string][]byte
+	inject409Once     bool
 }
 
 func newMockTelegramServer(token string) *mockTelegramServer {
@@ -173,6 +179,40 @@ func (m *mockTelegramServer) handle(w http.ResponseWriter, r *http.Request) {
 			},
 		})
 	case "sendChatAction":
+		var payload map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&payload)
+		m.mu.Lock()
+		m.chatActions = append(m.chatActions, fmt.Sprint(payload["action"]))
+		m.mu.Unlock()
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "result": true})
+	case "answerCallbackQuery":
+		var payload map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&payload)
+		m.mu.Lock()
+		m.answeredCallbacks = append(m.answeredCallbacks, payload)
+		m.mu.Unlock()
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "result": true})
+	case "editMessageText":
+		var payload map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&payload)
+		rec := mockTelegramSent{
+			Method: method,
+			ChatID: fmt.Sprint(payload["chat_id"]),
+		}
+		if mid, ok := payload["message_id"].(float64); ok {
+			rec.MessageID = int64(mid)
+		}
+		if rm, ok := payload["rich_message"].(map[string]any); ok {
+			if md, ok := rm["markdown"].(string); ok {
+				rec.Markdown = md
+			}
+		}
+		if mk, ok := payload["reply_markup"].(map[string]any); ok {
+			rec.ReplyMarkup = mk
+		}
+		m.mu.Lock()
+		m.edited = append(m.edited, rec)
+		m.mu.Unlock()
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "result": true})
 	case "getUpdates":
 		var req struct {
@@ -243,6 +283,9 @@ func (m *mockTelegramServer) handle(w http.ResponseWriter, r *http.Request) {
 		if txt, ok := payload["text"].(string); ok {
 			rec.Text = txt
 		}
+		if mk, ok := payload["reply_markup"].(map[string]any); ok {
+			rec.ReplyMarkup = mk
+		}
 		m.sent = append(m.sent, rec)
 		m.mu.Unlock()
 		_ = json.NewEncoder(w).Encode(map[string]any{
@@ -293,6 +336,9 @@ func (m *mockTelegramServer) handle(w http.ResponseWriter, r *http.Request) {
 			FileID string `json:"file_id"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&req)
+		m.mu.Lock()
+		m.getFileCalls = append(m.getFileCalls, req.FileID)
+		m.mu.Unlock()
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"ok": true,
 			"result": map[string]any{
@@ -601,5 +647,357 @@ func TestOfflineMockTelegramE2E(t *testing.T) {
 	_ = node2.Stop()
 	if strings.Contains(node2.LogText(), mockToken) {
 		t.Fatalf("bot token leaked into node-2.log")
+	}
+}
+
+func TestOfflineTelegramParityLosslessImageFenceNoRedownloadAnd401FastFail(t *testing.T) {
+	bcnBin := resolveBCNBin(t)
+	tmp := t.TempDir()
+	homeDir := filepath.Join(tmp, "home")
+	const mockToken = "900001:PARITY_TEST_TOKEN"
+	const agentID = "telegram-parity-test"
+	const chatID int64 = -100999888777
+	const topicID int64 = 7
+
+	// Build a minimal deterministic harness supporting approval + image send via bcc.
+	harnDir := filepath.Join(tmp, "harness-parity")
+	if err := os.MkdirAll(harnDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(harnDir, "plugin.toml"), []byte(`id = "harness-tg-parity"
+name = "TG Parity Harness"
+kind = "harness"
+version = "0.4.0-rc.1"
+api_version = 1
+min_host_version = "0.4.0-rc.1"
+license = "Apache-2.0"
+main = "index.lua"
+capabilities = ["approval"]
+
+[permissions]
+exec = ["bcc"]
+env = true
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(harnDir, "index.lua"), []byte(`local task = require("bazaar.task")
+local process = require("bazaar.process")
+local sessions = {}
+
+local function openSession(_ctx, _cfg, inp, emit)
+  local sid = tostring(inp.sessionId or "s1")
+  sessions[sid] = { workspace = inp.workspace, env = inp.env, emit = emit, pending = {} }
+  emit({ type = "session_started", sessionId = sid, providerSessionId = sid, model = "tg-parity" })
+  return { sessionId = sid, providerSessionId = sid, model = "tg-parity" }
+end
+
+local function startTurn(sessionId, input)
+  local s = sessions[sessionId]
+  local turnId = tostring((type(input) == "table" and input.turnId) or "turn-1")
+  s.emit({ type = "turn_started", sessionId = sessionId, turnId = turnId })
+  local check = process.exec({ command = "bcc", args = { "message", "check" }, cwd = s.workspace, env = s.env, timeoutMs = 15000 })
+  local out = tostring(check.stdout or "")
+  local target = out:match("%[target=(.-) msg=")
+  if out:find("ASK_APPROVAL", 1, true) then
+    local ch = task.channel(1)
+    s.pending["req-fence-1"] = ch
+    s.emit({
+      type = "approval_requested",
+      sessionId = sessionId,
+      turnId = turnId,
+      requestId = "req-fence-1",
+      title = "Run command",
+      description = "rm -rf *.log *.tmp && echo ` + "`" + "`" + "`" + `triple` + "`" + "`" + "`" + ` && [link](https://example.com)",
+      allowedScopes = { "once" },
+    })
+    ch:recv(15000)
+  elseif out:find("SEND_PNG", 1, true) and target then
+    local res = process.exec({ command = "bcc", args = { "message", "send", "--target", target, "--attachment", "pixel.png" }, stdin = "png attached", cwd = s.workspace, env = s.env, timeoutMs = 15000 })
+    if res.code ~= 0 then
+      error("bcc send failed: " .. tostring(res.stderr or res.stdout))
+    end
+  end
+  s.emit({ type = "turn_completed", sessionId = sessionId, turnId = turnId })
+  return { status = "completed" }
+end
+
+local function respondApproval(sessionId, requestId, decision, reason)
+  local s = sessions[sessionId]
+  if s and s.pending[requestId] then
+    s.pending[requestId]:try_send({ decision = decision, reason = reason })
+    s.pending[requestId] = nil
+  end
+end
+
+local function cancelTurn() return true end
+local function closeSession(sessionId) sessions[sessionId] = nil end
+
+return { openSession = openSession, startTurn = startTurn, cancelTurn = cancelTurn, respondApproval = respondApproval, closeSession = closeSession }
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	tgZip := filepath.Join(tmp, "channel-telegram.zip")
+	harnZip := filepath.Join(tmp, "harness-tg-parity.zip")
+	packagePluginDir(t, "..", tgZip)
+	packagePluginDir(t, harnDir, harnZip)
+	installPluginZip(t, bcnBin, homeDir, tgZip)
+	installPluginZip(t, bcnBin, homeDir, harnZip)
+	patchReceiptOverrides(t, homeDir, "channel-telegram", receiptOverrides{
+		Network:      []string{"127.0.0.1"},
+		PrivateHosts: []string{"127.0.0.1"},
+	})
+
+	// Place a real PNG fixture in the agent workspace.
+	wsDir := filepath.Join(homeDir, "workspaces", agentID)
+	if err := os.MkdirAll(wsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	pngBytes := []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0, 0, 0, 13, 'I', 'H', 'D', 'R'}
+	if err := os.WriteFile(filepath.Join(wsDir, "pixel.png"), pngBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	mock := newMockTelegramServer(mockToken)
+	defer mock.Close()
+
+	cfgToml := fmt.Sprintf(`version = 1
+revision = 1
+
+[[agents]]
+id = %q
+name = "TG Parity"
+mode = "session"
+sandbox = "workspace-write"
+
+  [[agents.channels]]
+  id = "tg-1"
+  plugin = "channel-telegram"
+
+    [agents.channels.options]
+    apiBase = %q
+    token = %q
+    pollTimeoutSec = 1
+
+  [[agents.harnesses]]
+  id = "h-1"
+  plugin = "harness-tg-parity"
+`, agentID, mock.srv.URL, mockToken)
+	if err := os.WriteFile(filepath.Join(homeDir, "config.toml"), []byte(cfgToml), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	node := startBCNNode(t, bcnBin, homeDir, nil, filepath.Join(tmp, "node-parity.log"))
+	defer func() {
+		if t.Failed() {
+			evs, _ := node.EventsSince(0)
+			t.Logf("audit events (%d): %+v\nlog:\n%s", len(evs), evs, node.LogText())
+		}
+		_ = node.Stop()
+	}()
+
+	if _, err := node.WaitEvent(15*time.Second, 0, func(ev auditEvent) bool {
+		return ev.Type == "channel.connected"
+	}); err != nil {
+		t.Fatalf("wait connected: %v", err)
+	}
+
+	mention := []map[string]any{{"type": "mention", "offset": 0, "length": len("@mock_e2e_bot")}}
+
+	// 1. Send PNG attachment + quote a parent with media -> must use sendDocument (NEVER sendPhoto),
+	//    must fire event-driven sendChatAction("typing"), and must NEVER call getFile for quoted parent media!
+	mock.pushUpdate(map[string]any{
+		"message": map[string]any{
+			"message_id":        2001,
+			"message_thread_id": topicID,
+			"is_topic_message":  true,
+			"date":              time.Now().Unix(),
+			"chat":              map[string]any{"id": chatID, "type": "supergroup", "is_forum": true, "title": "Parity Group"},
+			"from":              map[string]any{"id": 777001, "is_bot": false, "first_name": "Driver", "username": "driver_user"},
+			"text":              "@mock_e2e_bot SEND_PNG",
+			"entities":          mention,
+			"reply_to_message": map[string]any{
+				"message_id": 2000,
+				"date":       time.Now().Unix() - 1,
+				"chat":       map[string]any{"id": chatID, "type": "supergroup", "is_forum": true, "title": "Parity Group"},
+				"from":       map[string]any{"id": 777001, "is_bot": false, "first_name": "Driver", "username": "driver_user"},
+				"caption":    "quoted parent with media",
+				"document":   map[string]any{"file_id": "quoted-doc-do-not-download", "file_name": "old.bin"},
+			},
+		},
+	})
+
+	var pending []reviewConversation
+	deadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(deadline) {
+		pending, _ = node.ListPendingReviews(agentID)
+		if len(pending) > 0 {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if len(pending) == 0 {
+		t.Fatal("expected pending review")
+	}
+	runBCN(t, bcnBin, homeDir, nil, "agent", "review", "approve", pending[0].ID)
+
+	gotDoc := mock.waitSent(t, 15*time.Second, func(s mockTelegramSent) bool {
+		return s.Method == "sendDocument" && s.Filename == "pixel.png"
+	})
+	if string(gotDoc.DocumentBytes) != string(pngBytes) {
+		t.Fatalf("lossless PNG bytes mismatch")
+	}
+	for _, s := range mock.allSent() {
+		if s.Method == "sendPhoto" {
+			t.Fatalf("I14 regression: image was sent via lossy sendPhoto instead of sendDocument")
+		}
+	}
+
+	// Verify edited message with media does NOT trigger getFile either.
+	mock.pushUpdate(map[string]any{
+		"edited_message": map[string]any{
+			"message_id":        2001,
+			"message_thread_id": topicID,
+			"is_topic_message":  true,
+			"date":              time.Now().Unix(),
+			"edit_date":         time.Now().Unix() + 2,
+			"chat":              map[string]any{"id": chatID, "type": "supergroup", "is_forum": true, "title": "Parity Group"},
+			"from":              map[string]any{"id": 777001, "is_bot": false, "first_name": "Driver", "username": "driver_user"},
+			"caption":           "edited caption",
+			"document":          map[string]any{"file_id": "edited-doc-do-not-download", "file_name": "edit.bin"},
+		},
+	})
+	time.Sleep(400 * time.Millisecond)
+
+	mock.mu.Lock()
+	chatActions := append([]string(nil), mock.chatActions...)
+	getFileCalls := append([]string(nil), mock.getFileCalls...)
+	mock.mu.Unlock()
+	if !slices.Contains(chatActions, "typing") {
+		t.Fatalf("expected event-driven onTurnEvent to emit sendChatAction(typing), got %v", chatActions)
+	}
+	for _, fid := range getFileCalls {
+		if fid == "quoted-doc-do-not-download" || fid == "edited-doc-do-not-download" {
+			t.Fatalf("unexpected media re-download getFile(%q) for quoted/edited message", fid)
+		}
+	}
+
+	// 2. Approval card dynamic code fence + unauthorized actor rejection + requester approval!
+	mock.pushUpdate(map[string]any{
+		"message": map[string]any{
+			"message_id":        2002,
+			"message_thread_id": topicID,
+			"is_topic_message":  true,
+			"date":              time.Now().Unix(),
+			"chat":              map[string]any{"id": chatID, "type": "supergroup", "is_forum": true, "title": "Parity Group"},
+			"from":              map[string]any{"id": 777001, "is_bot": false, "first_name": "Driver", "username": "driver_user"},
+			"text":              "@mock_e2e_bot ASK_APPROVAL",
+			"entities":          mention,
+		},
+	})
+	promptMsg := mock.waitSent(t, 15*time.Second, func(s mockTelegramSent) bool {
+		return strings.Contains(s.Markdown, "Run command") && s.ReplyMarkup != nil
+	})
+	if !strings.Contains(promptMsg.Markdown, "````\nrm -rf *.log *.tmp") {
+		t.Fatalf("expected approval body wrapped in 4-backtick code fence, got:\n%s", promptMsg.Markdown)
+	}
+	// Extract first button callback_data.
+	rows, _ := promptMsg.ReplyMarkup["inline_keyboard"].([]any)
+	firstRow, _ := rows[0].([]any)
+	firstBtn, _ := firstRow[0].(map[string]any)
+	cbData, _ := firstBtn["callback_data"].(string)
+	if !strings.HasPrefix(cbData, "bcn:") {
+		t.Fatalf("unexpected callback_data: %q", cbData)
+	}
+
+	// Unauthorized actor click -> must alert and keep prompt active.
+	mock.pushUpdate(map[string]any{
+		"callback_query": map[string]any{
+			"id":   "cb-unauth-1",
+			"from": map[string]any{"id": 999999, "is_bot": false, "first_name": "Stranger"},
+			"data": cbData,
+			"message": map[string]any{
+				"message_id":        promptMsg.MessageID,
+				"message_thread_id": topicID,
+				"chat":              map[string]any{"id": chatID, "type": "supergroup"},
+			},
+		},
+	})
+	deadline = time.Now().Add(10 * time.Second)
+	var sawAlert bool
+	for time.Now().Before(deadline) {
+		mock.mu.Lock()
+		for _, ac := range mock.answeredCallbacks {
+			if ac["callback_query_id"] == "cb-unauth-1" && ac["show_alert"] == true {
+				sawAlert = true
+				break
+			}
+		}
+		mock.mu.Unlock()
+		if sawAlert {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !sawAlert {
+		t.Fatal("expected unauthorized actor callback to receive show_alert=true")
+	}
+
+	// Authorized requester click -> resolves cleanly & clears inline keyboard.
+	mock.pushUpdate(map[string]any{
+		"callback_query": map[string]any{
+			"id":   "cb-auth-1",
+			"from": map[string]any{"id": 777001, "is_bot": false, "first_name": "Driver"},
+			"data": cbData,
+			"message": map[string]any{
+				"message_id":        promptMsg.MessageID,
+				"message_thread_id": topicID,
+				"chat":              map[string]any{"id": chatID, "type": "supergroup"},
+			},
+		},
+	})
+	deadline = time.Now().Add(10 * time.Second)
+	var sawEdited bool
+	for time.Now().Before(deadline) {
+		mock.mu.Lock()
+		for _, ed := range mock.edited {
+			if ed.MessageID == promptMsg.MessageID {
+				sawEdited = true
+				break
+			}
+		}
+		mock.mu.Unlock()
+		if sawEdited {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !sawEdited {
+		t.Fatal("expected authorized approval click to edit prompt message and clear keyboard")
+	}
+	_ = node.Stop()
+
+	// 3. 401 Unauthorized on getMe fails fast (<5s) instead of waiting 60s startup timeout.
+	badHome := filepath.Join(tmp, "home-401")
+	installPluginZip(t, bcnBin, badHome, tgZip)
+	installPluginZip(t, bcnBin, badHome, harnZip)
+	patchReceiptOverrides(t, badHome, "channel-telegram", receiptOverrides{
+		Network:      []string{"127.0.0.1"},
+		PrivateHosts: []string{"127.0.0.1"},
+	})
+	badCfg := strings.ReplaceAll(cfgToml, mockToken, "900001:WRONG_REVOKED_TOKEN")
+	if err := os.WriteFile(filepath.Join(badHome, "config.toml"), []byte(badCfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	start401 := time.Now()
+	node401 := startBCNNode(t, bcnBin, badHome, nil, filepath.Join(tmp, "node-401.log"))
+	defer func() { _ = node401.Stop() }()
+	if _, err := node401.WaitEvent(8*time.Second, 0, func(ev auditEvent) bool {
+		return ev.Type == "channel.start.failed"
+	}); err != nil {
+		t.Fatalf("expected 401 getMe to fail fast with channel.start.failed: %v", err)
+	}
+	if elapsed := time.Since(start401); elapsed > 10*time.Second {
+		t.Fatalf("expected 401 getMe fast-fail, took %v", elapsed)
 	}
 }
