@@ -1,11 +1,22 @@
 package telegram_test
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"testing"
 
 	"github.com/open-bazaar/test-bazaar-plugin/fixtures"
 	"github.com/open-bazaar/test-bazaar-plugin/pkg/bcnacceptance"
 )
+
+func randomMarker(t *testing.T) string {
+	t.Helper()
+	var b [6]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		t.Fatal(err)
+	}
+	return "e2e-" + hex.EncodeToString(b[:])
+}
 
 type auditEvent = bcnacceptance.AuditEvent
 type reviewConversation = bcnacceptance.ReviewConversation
