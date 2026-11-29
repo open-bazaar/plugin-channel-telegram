@@ -473,7 +473,7 @@ func runLiveTelegramScenario(t *testing.T, bcnBin, testedToken, driverToken stri
 	if errKind := strings.TrimSpace(fmt.Sprint(failedEv.Error["kind"])); errKind == "" || errKind == "<nil>" {
 		t.Fatalf("expected 409 channel.connection.failed error.kind non-empty, got %+v", failedEv.Error)
 	}
-	recovered, err := activeNode.WaitEvent(60*time.Second, failedEv.Seq, func(ev auditEvent) bool {
+	recovered, err := activeNode.WaitEvent(liveWaitTimeout, failedEv.Seq, func(ev auditEvent) bool {
 		return ev.Type == "channel.connection.connected" && ev.PluginID == "channel-telegram"
 	})
 	if err != nil {
