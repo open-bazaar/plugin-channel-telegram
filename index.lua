@@ -649,12 +649,12 @@ local function buildLazyAttachments(sources)
       kind = item.kind or "",
       filename = item.filename,
       contentType = item.contentType or "",
-      remoteRef = json.encode({
+      remoteRef = {
         fileId = item.fileId,
         kind = item.kind or "",
         filename = item.filename,
         contentType = item.contentType or "",
-      }),
+      },
     }
   end
   return out
@@ -681,7 +681,9 @@ local function downloadAttachment(req)
     }
   end
   local ref = nil
-  if type(att.remoteRef) == "string" and #att.remoteRef > 0 then
+  if type(att.remoteRef) == "table" then
+    ref = att.remoteRef
+  elseif type(att.remoteRef) == "string" and #att.remoteRef > 0 then
     local decOk, parsed = pcall(json.decode, att.remoteRef)
     if decOk and type(parsed) == "table" then
       ref = parsed
