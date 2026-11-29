@@ -692,7 +692,7 @@ local function extractInboundContent(msg, opts)
   end
 
   if body == nil then
-    if #attList == 0 then
+    if #attList == 0 and #sources == 0 then
       return nil
     end
     body = ""
@@ -1549,13 +1549,25 @@ local function promptInteraction(prompt)
 
   local rawTitle = api.trim(prompt.title)
   local rawBody = api.trim(prompt.body)
-  local clippedBody = #rawBody > 28000 and (api.utf16Slice(rawBody, 27990) .. "…") or rawBody
+  local titlePart = rawTitle ~= "" and ("## " .. api.utf8ByteSlice(rawTitle, 1024)) or ""
+  -- Reserve space for title, separator, dynamic fence wrapper, and later status redraw footer
+  -- while enforcing outbound.MAX_RICH_MARKDOWN_BYTES in UTF-8 bytes (not UTF-16 code units).
+  local maxApprovalBytes = outbound.MAX_RICH_MARKDOWN_BYTES - 512
+  local fence = rawBody ~= "" and markdownFence(rawBody) or ""
+  local overhead = (titlePart ~= "" and (#titlePart + 2) or 0) + (rawBody ~= "" and (#fence * 2 + 2) or 0)
+  local bodyBudget = math.max(0, maxApprovalBytes - overhead)
+  local clippedBody = rawBody
+  if #clippedBody > bodyBudget then
+    local ellipsis = "…"
+    local sliceBudget = math.max(0, bodyBudget - #ellipsis)
+    clippedBody = api.utf8ByteSlice(clippedBody, sliceBudget) .. ellipsis
+    fence = markdownFence(clippedBody)
+  end
   local mdParts = {}
-  if rawTitle ~= "" then
-    mdParts[#mdParts + 1] = "## " .. rawTitle
+  if titlePart ~= "" then
+    mdParts[#mdParts + 1] = titlePart
   end
   if clippedBody ~= "" then
-    local fence = markdownFence(clippedBody)
     mdParts[#mdParts + 1] = fence .. "\n" .. clippedBody .. "\n" .. fence
   end
   local baseMarkdown = #mdParts > 0 and table.concat(mdParts, "\n\n") or "## Confirmation required"

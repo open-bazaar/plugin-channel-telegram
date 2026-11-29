@@ -17,6 +17,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 func TestOfflinePackageAndInspect(t *testing.T) {
@@ -697,6 +698,9 @@ local function startTurn(sessionId, input)
   s.emit({ type = "turn_started", sessionId = sessionId, turnId = turnId })
   local check = process.exec({ command = "bcc", args = { "message", "check" }, cwd = s.workspace, env = s.env, timeoutMs = 15000 })
   local out = tostring(check.stdout or "")
+  if out:find("edit_of=", 1, true) then
+    s.sawEdit = true
+  end
   local target = out:match("%[target=(.-) msg=")
   if out:find("ASK_APPROVAL", 1, true) then
     local ch = task.channel(1)
@@ -706,8 +710,8 @@ local function startTurn(sessionId, input)
       sessionId = sessionId,
       turnId = turnId,
       requestId = "req-fence-1",
-      title = "Run command",
-      description = "rm -rf *.log *.tmp && echo ` + "`" + "`" + "`" + `triple` + "`" + "`" + "`" + ` && [link](https://example.com)",
+      title = s.sawEdit and "Run command [edit_seen]" or "Run command",
+      description = "rm -rf *.log *.tmp && echo ` + "`" + "`" + "`" + `triple` + "`" + "`" + "`" + ` && " .. string.rep("中", 12000),
       allowedScopes = { "once" },
     })
     ch:recv(15000)
@@ -853,7 +857,8 @@ sandbox = "workspace-write"
 		}
 	}
 
-	// Verify edited message with media does NOT trigger getFile either.
+	// Verify edited message with media (including caption removal!) does NOT trigger getFile
+	// and still emits an empty-body edit to clear stale text on the host.
 	mock.pushUpdate(map[string]any{
 		"edited_message": map[string]any{
 			"message_id":        2001,
@@ -863,7 +868,6 @@ sandbox = "workspace-write"
 			"edit_date":         time.Now().Unix() + 2,
 			"chat":              map[string]any{"id": chatID, "type": "supergroup", "is_forum": true, "title": "Parity Group"},
 			"from":              map[string]any{"id": 777001, "is_bot": false, "first_name": "Driver", "username": "driver_user"},
-			"caption":           "edited caption",
 			"document":          map[string]any{"file_id": "edited-doc-do-not-download", "file_name": "edit.bin"},
 		},
 	})
@@ -882,7 +886,7 @@ sandbox = "workspace-write"
 		}
 	}
 
-	// 2. Approval card dynamic code fence + unauthorized actor rejection + requester approval!
+	// 2. Approval card dynamic code fence + 32 KiB UTF-8 byte budget + unauthorized actor rejection + requester approval!
 	mock.pushUpdate(map[string]any{
 		"message": map[string]any{
 			"message_id":        2002,
@@ -900,6 +904,15 @@ sandbox = "workspace-write"
 	})
 	if !strings.Contains(promptMsg.Markdown, "````\nrm -rf *.log *.tmp") {
 		t.Fatalf("expected approval body wrapped in 4-backtick code fence, got:\n%s", promptMsg.Markdown)
+	}
+	if len(promptMsg.Markdown) > 32768 {
+		t.Fatalf("approval card Markdown exceeded 32 KiB UTF-8 byte budget: %d bytes", len(promptMsg.Markdown))
+	}
+	if !utf8.ValidString(promptMsg.Markdown) {
+		t.Fatalf("clipped CJK approval card Markdown is not valid UTF-8")
+	}
+	if !strings.Contains(promptMsg.Markdown, "[edit_seen]") {
+		t.Fatalf("expected empty-body caption-removal edit to be delivered to host and visible via bcc message check (edit_of=); got:\n%s", promptMsg.Markdown[:min(len(promptMsg.Markdown), 200)])
 	}
 	// Extract first button callback_data.
 	rows, _ := promptMsg.ReplyMarkup["inline_keyboard"].([]any)

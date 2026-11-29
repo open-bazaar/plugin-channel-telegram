@@ -158,6 +158,38 @@ function M.replaceLiteral(str, needle, replacement)
   return table.concat(out)
 end
 
+-- Slice str to at most maxBytes UTF-8 bytes without splitting multi-byte UTF-8 codepoints.
+function M.utf8ByteSlice(str, maxBytes)
+  if type(str) ~= "string" or #str == 0 or not maxBytes or maxBytes <= 0 then
+    return ""
+  end
+  if #str <= maxBytes then
+    return str
+  end
+  local len = #str
+  local i = 1
+  local lastOk = 0
+  while i <= len do
+    local b = str:byte(i)
+    local charBytes = 1
+    if b < 0x80 then
+      charBytes = 1
+    elseif b >= 0xC2 and b <= 0xDF and i + 1 <= len then
+      charBytes = 2
+    elseif b >= 0xE0 and b <= 0xEF and i + 2 <= len then
+      charBytes = 3
+    elseif b >= 0xF0 and b <= 0xF4 and i + 3 <= len then
+      charBytes = 4
+    end
+    if i + charBytes - 1 > maxBytes then
+      break
+    end
+    i = i + charBytes
+    lastOk = i - 1
+  end
+  return str:sub(1, lastOk)
+end
+
 -- Slice str to at most maxUnits UTF-16 code units without splitting UTF-8 characters or surrogate pairs.
 function M.utf16Slice(str, maxUnits)
   if type(str) ~= "string" or #str == 0 or not maxUnits or maxUnits <= 0 then
