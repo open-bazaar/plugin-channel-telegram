@@ -1,0 +1,85 @@
+local bcn = require "bcn"
+local errors = require "errors"
+local values = require "values"
+
+local identity = {}
+
+local PROVIDER_PREFIX = "telegram"
+
+-- A Telegram conversation, addressed the way Telegram itself addresses it.
+--
+-- chat_id is the numeric id of a chat this bot has seen, or an @username for a peer
+-- it has not: Bot API accepts either as chat_id, and a username is the only address
+-- available before the first message arrives.
+local Identity = {}
+Identity.__index = Identity
+
+function identity.new(bot_id, chat_id, topic_id)
+	if bot_id <= 0 then
+		errors.raise("ValueError", "Telegram bot_id must be positive")
+	end
+	if type(chat_id) == "string" then
+		if not values.starts(chat_id, "@") or values.length(chat_id) < 2 then
+			errors.raise("ValueError", "Telegram chat_id text must be an @username")
+		end
+	elseif chat_id == 0 then
+		errors.raise("ValueError", "Telegram chat_id must be non-zero")
+	end
+	if topic_id < 0 then
+		errors.raise("ValueError", "Telegram topic_id must be non-negative")
+	end
+	return setmetatable({ bot_id = bot_id, chat_id = chat_id, topic_id = topic_id }, Identity)
+end
+
+-- replace is dataclasses.replace with another chat_id.
+function Identity:with_chat(chat_id)
+	return identity.new(self.bot_id, chat_id, self.topic_id)
+end
+
+function Identity:provider_thread_id()
+	return string.format("%s:%s:%s:%s", PROVIDER_PREFIX, self.bot_id, self.chat_id, self.topic_id)
+end
+
+function Identity:thread_identity()
+	return string.format("telegram:bot:%s:chat:%s:topic:%s", self.bot_id, self.chat_id, self.topic_id)
+end
+
+function Identity:channel_session_id()
+	return bcn.uuid.v5(bcn.uuid.url, self:thread_identity())
+end
+
+function Identity:session_id()
+	return bcn.uuid.v5(bcn.uuid.url, "bcn:" .. self:thread_identity())
+end
+
+function Identity:message_id(provider_message_id)
+	if provider_message_id < 0 then
+		errors.raise("ValueError", "Telegram message_id must be non-negative")
+	end
+	return bcn.uuid.v5(bcn.uuid.url,
+		string.format("telegram:bot:%s:chat:%s:message:%s", self.bot_id, self.chat_id, provider_message_id))
+end
+
+function identity.parse_provider_thread_id(value)
+	if not values.str(value) or value == "" then
+		errors.raise("ValueError", "Telegram provider_thread_id must be non-empty")
+	end
+	local parts = {}
+	for part in (value .. ":"):gmatch "([^:]*):" do
+		parts[#parts + 1] = part
+	end
+	if #parts ~= 4 or parts[1] ~= PROVIDER_PREFIX then
+		errors.raise("ValueError", "Telegram provider_thread_id has invalid format")
+	end
+	local bot_id, topic_id = values.integer(parts[2]), values.integer(parts[4])
+	if bot_id == nil or topic_id == nil then
+		errors.raise("ValueError", "Telegram provider_thread_id contains invalid integers")
+	end
+	local chat_id = values.integer(parts[3])
+	if chat_id == nil then
+		chat_id = parts[3]
+	end
+	return identity.new(bot_id, chat_id, topic_id)
+end
+
+return identity
