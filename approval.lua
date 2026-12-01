@@ -72,6 +72,8 @@ function Approval.init(self, input, token)
 	self.approval_tokens_by_request = {}
 	self.resolved_tokens = {}
 	self.resolved_order = {}
+	self.resolved_head = 1
+	self.resolved_tail = 0
 	self.tasks = { n = 0 }
 	return self
 end
@@ -243,7 +245,7 @@ function Approval:request_approval(request, timeout_ms)
 		error(result, 0)
 	end
 	if result == nil then
-		-- the deadline does what cancelling the request did in 0.3
+		-- let the deadline expire the in-flight approval request
 		self:remember_resolved(token, "rejected")
 		self:close_approval_card(pending, TEXT["approval.feedback.cancelled"])
 		return {
@@ -423,12 +425,21 @@ end
 
 function Approval:remember_resolved(token, state)
 	if self.resolved_tokens[token] == nil then
-		self.resolved_order[#self.resolved_order + 1] = token
+		local tail = self.resolved_tail + 1
+		self.resolved_tail = tail
+		self.resolved_order[tail] = token
 	end
 	self.resolved_tokens[token] = state
-	while #self.resolved_order > RESOLVED_TOKEN_LIMIT do
-		local oldest = table.remove(self.resolved_order, 1)
+	while self.resolved_tail - self.resolved_head + 1 > RESOLVED_TOKEN_LIMIT do
+		local head = self.resolved_head
+		local oldest = self.resolved_order[head]
+		self.resolved_order[head] = nil
+		self.resolved_head = head + 1
 		self.resolved_tokens[oldest] = nil
+	end
+	if self.resolved_head > self.resolved_tail then
+		self.resolved_head = 1
+		self.resolved_tail = 0
 	end
 end
 
@@ -468,9 +479,11 @@ end
 local function markdown_fence(value)
 	local longest, current = 0, 0
 	for i = 1, #value do
-		if value:sub(i, i) == "`" then
+		if value:byte(i) == 96 then
 			current = current + 1
-			longest = math.max(longest, current)
+			if current > longest then
+				longest = current
+			end
 		else
 			current = 0
 		end

@@ -64,20 +64,22 @@ function identity.parse_provider_thread_id(value)
 	if not values.str(value) or value == "" then
 		errors.raise("ValueError", "Telegram provider_thread_id must be non-empty")
 	end
-	local parts = {}
-	for part in (value .. ":"):gmatch "([^:]*):" do
-		parts[#parts + 1] = part
-	end
-	if #parts ~= 4 or parts[1] ~= PROVIDER_PREFIX then
+	local c1 = value:find(":", 1, true)
+	local c2 = c1 and value:find(":", c1 + 1, true)
+	local c3 = c2 and value:find(":", c2 + 1, true)
+	if not c3 or value:find(":", c3 + 1, true) or c1 ~= #PROVIDER_PREFIX + 1 or not values.starts(value, PROVIDER_PREFIX) then
 		errors.raise("ValueError", "Telegram provider_thread_id has invalid format")
 	end
-	local bot_id, topic_id = values.integer(parts[2]), values.integer(parts[4])
+	local bot_part = value:sub(c1 + 1, c2 - 1)
+	local chat_part = value:sub(c2 + 1, c3 - 1)
+	local topic_part = value:sub(c3 + 1)
+	local bot_id, topic_id = values.integer(bot_part), values.integer(topic_part)
 	if bot_id == nil or topic_id == nil then
 		errors.raise("ValueError", "Telegram provider_thread_id contains invalid integers")
 	end
-	local chat_id = values.integer(parts[3])
+	local chat_id = values.integer(chat_part)
 	if chat_id == nil then
-		chat_id = parts[3]
+		chat_id = chat_part
 	end
 	return identity.new(bot_id, chat_id, topic_id)
 end

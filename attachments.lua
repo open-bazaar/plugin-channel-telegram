@@ -84,14 +84,19 @@ end
 -- nested_blocks gathers the blocks nested under this one, spending the budget on its
 -- items.
 local function nested_blocks(block, remaining)
+	local has_blocks = values.list(block.blocks)
+	local items = block.items
+	local has_items = values.list(items)
+	if not has_blocks and not has_items then
+		return nil
+	end
 	local nested = {}
-	if values.list(block.blocks) then
+	if has_blocks then
 		for _, b in ipairs(block.blocks) do
 			nested[#nested + 1] = b
 		end
 	end
-	local items = block.items
-	if not values.list(items) then
+	if not has_items then
 		return nested
 	end
 	for _, item in ipairs(items) do
@@ -125,7 +130,7 @@ local function collect_rich_media(blocks, sources, message_label, depth, remaini
 				sources[#sources + 1] = found
 			end
 			local nested = nested_blocks(block, remaining)
-			if #nested > 0 then
+			if nested ~= nil and #nested > 0 then
 				collect_rich_media(nested, sources, message_label, depth + 1, remaining)
 			end
 		end

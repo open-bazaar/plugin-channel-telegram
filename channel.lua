@@ -34,7 +34,7 @@ local function retry_delay(e, backoff)
 end
 
 local function safe_display_name(value)
-	if not values.str(value) or values.strip(value) == "" or value:find("]", 1, true) then
+	if not values.str(value) or values.is_blank(value) or value:find("]", 1, true) then
 		return nil
 	end
 	if utf8.len(value) then
@@ -81,6 +81,7 @@ function Channel.init(self, input, token)
 	self.reviews = {}
 	self.group_threads = {}
 	self.group_messages = {}
+	self.agent_addr = ".agent." .. bcn.instance.agent
 	return self
 end
 
@@ -96,9 +97,9 @@ function Channel:publish(event_name, payload, target_kind, err)
 	}, payload, nil, err)
 end
 
--- deliver hands an inbound message to the agent, as 0.3's receive() yielded it.
+-- deliver hands an inbound message to the agent.
 function Channel:deliver(message)
-	bcn.send(".agent." .. bcn.instance.agent, "inbound", message)
+	bcn.send(self.agent_addr, "inbound", message)
 end
 
 function Channel:get_identity()
@@ -335,7 +336,10 @@ end
 function Channel:presentation(chat, target_kind, topic_id, topic_presentation)
 	if target_kind == "dm" then
 		local username = chat.username
-		local handle = values.str(username) and username:gsub("^@", "", 1) or nil
+		local handle = nil
+		if values.str(username) then
+			handle = username:byte(1) == 64 and username:sub(2) or username
+		end
 		return { handle = handle ~= "" and handle or nil }
 	end
 	if topic_id ~= 0 then
@@ -662,14 +666,12 @@ local function username(sender)
 end
 
 local function profile_name(sender)
-	local parts = {}
-	for _, key in ipairs { "first_name", "last_name" } do
-		local part = safe_display_name(sender[key])
-		if part ~= nil then
-			parts[#parts + 1] = part
-		end
+	local first = safe_display_name(sender.first_name)
+	local last = safe_display_name(sender.last_name)
+	if first ~= nil and last ~= nil then
+		return first .. " " .. last
 	end
-	return #parts > 0 and table.concat(parts, " ") or nil
+	return first or last
 end
 
 local function sender_kind(message)
@@ -733,11 +735,12 @@ function channel.text_projection(message)
 	if values.str(caption) and caption ~= "" then
 		return caption, "caption", entity_list(message.caption_entities)
 	end
-	return nil, "message", {}
+	return nil, "message", values.EMPTY
 end
 
 function channel.explicitly_mentions_current_bot(text, entities, bot_id, bot_username)
 	local name = bot_username:lower()
+	local at_name = name ~= "" and ("@" .. name) or ""
 	for _, entity in ipairs(entities) do
 		local entity_type = entity.type
 		if entity_type == "text_mention" then
@@ -749,7 +752,7 @@ function channel.explicitly_mentions_current_bot(text, entities, bot_id, bot_use
 			local entity_text = channel.utf16_entity_text(text, entity)
 			if entity_text ~= nil then
 				if entity_type == "mention" then
-					if name ~= "" and entity_text:lower() == "@" .. name then
+					if at_name ~= "" and entity_text:lower() == at_name then
 						return true
 					end
 				else
@@ -774,21 +777,32 @@ function channel.utf16_entity_text(text, entity)
 	if not utf8.len(text) then
 		return nil
 	end
-	local starts, unit = {}, 0
+	local target_end = offset + length
+	local unit = 0
+	local first, stop
 	for position, code in utf8.codes(text) do
-		starts[unit] = position
+		if unit == offset then
+			first = position
+		end
+		if unit == target_end then
+			stop = position
+			break
+		end
 		if code >= 0x10000 then
-			starts[unit + 1] = false
+			if unit + 1 == offset or unit + 1 == target_end then
+				return nil
+			end
 			unit = unit + 2
 		else
 			unit = unit + 1
 		end
+		if unit > target_end then
+			return nil
+		end
 	end
-	starts[unit] = #text + 1
-	if offset > unit or offset + length > unit then
-		return nil
+	if unit == target_end and stop == nil then
+		stop = #text + 1
 	end
-	local first, stop = starts[offset], starts[offset + length]
 	if not first or not stop then
 		return nil
 	end

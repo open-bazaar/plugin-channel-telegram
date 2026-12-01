@@ -1,3 +1,4 @@
+local bcn = require "bcn"
 local approval = require "approval"
 local attachments = require "attachments"
 local errors = require "errors"
@@ -9,91 +10,160 @@ local outbound = {}
 local MAX_RICH_MARKDOWN_BYTES = 32768
 local MAX_RICH_BLOCKS = 500
 
--- fence is _FENCE: the opening run of backticks or tildes, and the rest of the line.
-local function fence(line)
-	local marker, rest = line:match "^%s*(```+)(.*)$"
-	if not marker then
-		marker, rest = line:match "^%s*(~~~+)(.*)$"
+local function is_space_byte(b)
+	return b == 32 or (b >= 9 and b <= 13) or (b >= 28 and b <= 31)
+end
+
+local function is_lua_ws(b)
+	return b == 32 or (b >= 9 and b <= 13)
+end
+
+local function first_non_space(line)
+	local n = #line
+	for i = 1, n do
+		if not is_space_byte(line:byte(i)) then
+			return i
+		end
 	end
-	return marker, rest
+	return nil
+end
+
+local function rest_is_blank(line, pos)
+	local n = #line
+	for i = pos, n do
+		if not is_space_byte(line:byte(i)) then
+			return false
+		end
+	end
+	return true
+end
+
+-- fence returns the opening fence byte ('`' or '~'), run length (>= 3), and the byte
+-- position immediately after the fence run; nil if line does not open a fence.
+local function fence(line)
+	local n = #line
+	local i = 1
+	while i <= n and is_lua_ws(line:byte(i)) do
+		i = i + 1
+	end
+	if i > n then
+		return nil
+	end
+	local b = line:byte(i)
+	if b ~= 96 and b ~= 126 then
+		return nil
+	end
+	local j = i + 1
+	while j <= n and line:byte(j) == b do
+		j = j + 1
+	end
+	local len = j - i
+	if len < 3 then
+		return nil
+	end
+	return b, len, j
 end
 
 local function list_item(line)
 	return line:find "^%s*[-*+]%s" or line:find "^%s*%d+[.)]%s"
 end
 
--- only reports whether text is one or more of character and nothing else.
-local function only(text, character)
-	return text ~= "" and text:gsub((character:gsub("%p", "%%%0")), "") == ""
+-- only_byte reports whether line[start_pos..end_pos] is non-empty and all byte b.
+local function only_byte(text, b, start_pos, end_pos)
+	local s = start_pos or 1
+	local e = end_pos or #text
+	if s > e then
+		return false
+	end
+	for i = s, e do
+		if text:byte(i) ~= b then
+			return false
+		end
+	end
+	return true
 end
 
--- block_count is at least as many blocks as Telegram counts for this Markdown.
+local function step_block_count(line, count, open_byte, open_len)
+	local fbyte, flen, rest_pos = fence(line)
+	if open_byte ~= nil then
+		if fbyte == open_byte and flen >= open_len and rest_is_blank(line, rest_pos) then
+			return count, nil, 0
+		end
+		return count, open_byte, open_len
+	elseif fbyte ~= nil then
+		return count + 1, fbyte, flen
+	end
+	local first = first_non_space(line)
+	if first == nil then
+		return count, nil, 0
+	end
+	if list_item(line) then
+		return count + 3, nil, 0
+	end
+	local b = line:byte(first)
+	if b == 62 or b == 124 then -- '>' or '|'
+		return count + 2, nil, 0
+	end
+	return count + 1, nil, 0
+end
+
+-- block_count_state is at least as many blocks as Telegram counts for this Markdown,
+-- advancing from an optional prior fence state.
 --
 -- A fenced block is one block. Any other line counts as the blocks it can open: a list
 -- item with its paragraph and list, a quoted or table line with its container, and a
 -- paragraph line as itself.
-local function block_count(markdown)
-	local count = 0
-	local open
+local function block_count_state(markdown, count, open_byte, open_len)
+	count = count or 0
+	open_len = open_len or 0
 	for _, line in ipairs(values.splitlines(markdown)) do
-		local marker, rest = fence(line)
-		if open ~= nil then
-			if marker ~= nil and marker:sub(1, 1) == open:sub(1, 1) and #marker >= #open and values.strip(rest) == "" then
-				open = nil
-			end
-		elseif marker ~= nil then
-			open = marker
-			count = count + 1
-		else
-			local stripped = values.strip(line)
-			if stripped ~= "" then
-				if list_item(line) then
-					count = count + 3
-				elseif values.starts(stripped, ">") or values.starts(stripped, "|") then
-					count = count + 2
-				else
-					count = count + 1
-				end
-			end
-		end
+		count, open_byte, open_len = step_block_count(line, count, open_byte, open_len)
 	end
-	return count
-end
-
-local function fits(markdown)
-	return #markdown <= MAX_RICH_MARKDOWN_BYTES and block_count(markdown) <= MAX_RICH_BLOCKS
+	return count, open_byte, open_len
 end
 
 local function markdown_blocks(markdown)
 	local blocks, lines = {}, {}
-	local fence_character
+	local fence_byte
 	local fence_length = 0
 	local details_depth = 0
 
 	for _, line in ipairs(values.splitlines(markdown)) do
-		local stripped = values.strip(line)
-		local marker = fence(line)
-		if fence_character == nil and marker ~= nil then
-			fence_character = marker:sub(1, 1)
-			fence_length = #marker
-		elseif fence_character ~= nil and values.starts(stripped, string.rep(fence_character, fence_length)) then
-			local first = stripped:match "^(%S+)"
-			if first and only(first, fence_character) and #first >= fence_length then
-				fence_character = nil
+		local first = first_non_space(line)
+		local blank = first == nil
+		if fence_byte == nil then
+			local fbyte, flen = fence(line)
+			if fbyte ~= nil then
+				fence_byte = fbyte
+				fence_length = flen
+			end
+		elseif not blank and line:byte(first) == fence_byte then
+			-- Closing fence starts with >= fence_length fence bytes followed by end/whitespace.
+			local n = #line
+			local j = first
+			while j <= n and not is_lua_ws(line:byte(j)) do
+				j = j + 1
+			end
+			local token_len = j - first
+			if token_len >= fence_length and only_byte(line, fence_byte, first, j - 1) then
+				fence_byte = nil
 				fence_length = 0
 			end
 		end
 
-		if fence_character == nil then
-			local folded = stripped:lower()
+		if fence_byte == nil and not blank and line:find("<", first, true) then
+			local folded = line:lower()
 			details_depth = details_depth + values.count(folded, "<details")
 			details_depth = details_depth - values.count(folded, "</details>")
 			details_depth = math.max(0, details_depth)
 		end
 
-		if stripped == "" and fence_character == nil and details_depth == 0 then
+		if blank and fence_byte == nil and details_depth == 0 then
 			if #lines > 0 then
-				blocks[#blocks + 1] = values.strip_newlines(table.concat(lines, "\n"))
+				local block = values.strip_newlines(table.concat(lines, "\n"))
+				if block ~= "" then
+					blocks[#blocks + 1] = block
+				end
 				lines = {}
 			end
 		else
@@ -102,38 +172,62 @@ local function markdown_blocks(markdown)
 	end
 
 	if #lines > 0 then
-		blocks[#blocks + 1] = values.strip_newlines(table.concat(lines, "\n"))
-	end
-	local out = {}
-	for _, block in ipairs(blocks) do
+		local block = values.strip_newlines(table.concat(lines, "\n"))
 		if block ~= "" then
-			out[#out + 1] = block
+			blocks[#blocks + 1] = block
 		end
 	end
-	return out
+	return blocks
 end
 
 local function split_utf8_text(text, byte_limit)
 	if byte_limit <= 0 then
 		errors.raise("ValueError", "Telegram markdown byte limit must be positive")
 	end
-	local parts, current = {}, {}
-	local current_bytes = 0
-	for _, character in ipairs(values.chars(text)) do
-		local size = #character
-		if size > byte_limit then
+	local n = #text
+	if n == 0 then
+		return {}
+	end
+	if n <= byte_limit then
+		return { text }
+	end
+	local parts = {}
+	if utf8.len(text) then
+		local chunk_start = 1
+		local prev_pos = 1
+		local first_code = true
+		for pos in utf8.codes(text) do
+			if not first_code then
+				local char_size = pos - prev_pos
+				if char_size > byte_limit then
+					errors.raise("ValueError", "Telegram markdown contains an oversized character")
+				end
+				if pos - chunk_start > byte_limit then
+					parts[#parts + 1] = text:sub(chunk_start, prev_pos - 1)
+					chunk_start = prev_pos
+				end
+			end
+			prev_pos = pos
+			first_code = false
+		end
+		local last_size = n + 1 - prev_pos
+		if last_size > byte_limit then
 			errors.raise("ValueError", "Telegram markdown contains an oversized character")
 		end
-		if #current > 0 and current_bytes + size > byte_limit then
-			parts[#parts + 1] = table.concat(current)
-			current = {}
-			current_bytes = 0
+		if n + 1 - chunk_start > byte_limit then
+			parts[#parts + 1] = text:sub(chunk_start, prev_pos - 1)
+			chunk_start = prev_pos
 		end
-		current[#current + 1] = character
-		current_bytes = current_bytes + size
-	end
-	if #current > 0 then
-		parts[#parts + 1] = table.concat(current)
+		if chunk_start <= n then
+			parts[#parts + 1] = text:sub(chunk_start, n)
+		end
+	else
+		local pos = 1
+		while pos <= n do
+			local stop = math.min(n, pos + byte_limit - 1)
+			parts[#parts + 1] = text:sub(pos, stop)
+			pos = stop + 1
+		end
 	end
 	return parts
 end
@@ -141,10 +235,10 @@ end
 local function split_oversized_block(block)
 	local lines = values.splitlines(block)
 	if #lines >= 3 then
-		local marker = fence(lines[1])
-		if marker ~= nil then
+		local fbyte, flen = fence(lines[1])
+		if fbyte ~= nil then
 			local closing = values.strip(lines[#lines])
-			if only(closing, marker:sub(1, 1)) and #closing >= #marker then
+			if #closing >= flen and only_byte(closing, fbyte) then
 				local prefix = lines[1] .. "\n"
 				local suffix = "\n" .. lines[#lines]
 				local budget = MAX_RICH_MARKDOWN_BYTES - #prefix - #suffix
@@ -162,35 +256,58 @@ local function split_oversized_block(block)
 	end
 
 	local pieces = {}
-	local current = ""
-	for _, line in ipairs(lines) do
-		local candidate = current == "" and line or current .. "\n" .. line
-		if fits(candidate) then
-			current = candidate
-		else
-			if current ~= "" then
-				pieces[#pieces + 1] = current
-				current = ""
+	local current_lines = {}
+	local current_bytes = 0
+	local current_blocks = 0
+	local open_byte = nil
+	local open_len = 0
+
+	local function flush_current()
+		if #current_lines > 0 then
+			local text = table.concat(current_lines, "\n")
+			if text ~= "" then
+				pieces[#pieces + 1] = text
 			end
-			if #line <= MAX_RICH_MARKDOWN_BYTES then
-				current = line
+			current_lines = {}
+			current_bytes = 0
+			current_blocks = 0
+			open_byte = nil
+			open_len = 0
+		end
+	end
+
+	for _, line in ipairs(lines) do
+		if #current_lines == 0 and line == "" then
+			-- Leading blank lines stay empty, matching empty-string accumulation.
+		else
+			local next_bytes = #current_lines == 0 and #line or (current_bytes + 1 + #line)
+			local next_blocks, next_open_byte, next_open_len = step_block_count(line, current_blocks, open_byte, open_len)
+			if next_bytes <= MAX_RICH_MARKDOWN_BYTES and next_blocks <= MAX_RICH_BLOCKS then
+				current_lines[#current_lines + 1] = line
+				current_bytes = next_bytes
+				current_blocks = next_blocks
+				open_byte = next_open_byte
+				open_len = next_open_len
 			else
-				for _, piece in ipairs(split_utf8_text(line, MAX_RICH_MARKDOWN_BYTES)) do
-					pieces[#pieces + 1] = piece
+				flush_current()
+				if #line <= MAX_RICH_MARKDOWN_BYTES then
+					if line ~= "" then
+						current_lines[1] = line
+						current_bytes = #line
+						current_blocks, open_byte, open_len = step_block_count(line, 0, nil, 0)
+					end
+				else
+					for _, piece in ipairs(split_utf8_text(line, MAX_RICH_MARKDOWN_BYTES)) do
+						if piece ~= "" then
+							pieces[#pieces + 1] = piece
+						end
+					end
 				end
 			end
 		end
 	end
-	if current ~= "" then
-		pieces[#pieces + 1] = current
-	end
-	local out = {}
-	for _, piece in ipairs(pieces) do
-		if piece ~= "" then
-			out[#out + 1] = piece
-		end
-	end
-	return out
+	flush_current()
+	return pieces
 end
 
 -- split_rich_markdown is markdown as the parts it is sent in: {ordinal, markdown}.
@@ -198,47 +315,91 @@ function outbound.split_rich_markdown(markdown)
 	if not values.str(markdown) then
 		errors.raise("TypeError", "Telegram outbound markdown must be text")
 	end
-	if values.strip(markdown) == "" then
+	if values.is_blank(markdown) then
 		return {}
 	end
 
 	local pieces = {}
 	for _, block in ipairs(markdown_blocks(markdown)) do
-		if fits(block) then
-			pieces[#pieces + 1] = block
+		local bcount, bopen_byte, bopen_len = block_count_state(block, 0, nil, 0)
+		if #block <= MAX_RICH_MARKDOWN_BYTES and bcount <= MAX_RICH_BLOCKS then
+			pieces[#pieces + 1] = { text = block, blocks = bcount, open_byte = bopen_byte, open_len = bopen_len }
 		else
 			for _, piece in ipairs(split_oversized_block(block)) do
-				pieces[#pieces + 1] = piece
+				local pcount, popen_byte, popen_len = block_count_state(piece, 0, nil, 0)
+				pieces[#pieces + 1] = { text = piece, blocks = pcount, open_byte = popen_byte, open_len = popen_len }
 			end
 		end
 	end
 
 	local parts = {}
-	local current = ""
-	for _, piece in ipairs(pieces) do
-		local candidate = current == "" and piece or current .. "\n\n" .. piece
-		if fits(candidate) then
-			current = candidate
-		else
-			if current ~= "" then
-				parts[#parts + 1] = current
-			end
-			current = piece
+	local current_pieces = {}
+	local current_bytes = 0
+	local current_blocks = 0
+	local open_byte = nil
+	local open_len = 0
+
+	local function flush_part()
+		if #current_pieces > 0 then
+			parts[#parts + 1] = {
+				text = #current_pieces == 1 and current_pieces[1] or table.concat(current_pieces, "\n\n"),
+				bytes = current_bytes,
+				blocks = current_blocks,
+			}
+			current_pieces = {}
+			current_bytes = 0
+			current_blocks = 0
+			open_byte = nil
+			open_len = 0
 		end
 	end
-	if current ~= "" then
-		parts[#parts + 1] = current
+
+	for _, piece in ipairs(pieces) do
+		if #current_pieces == 0 then
+			current_pieces[1] = piece.text
+			current_bytes = #piece.text
+			current_blocks = piece.blocks
+			open_byte = piece.open_byte
+			open_len = piece.open_len
+		else
+			local next_bytes = current_bytes + 2 + #piece.text
+			local next_blocks, next_open_byte, next_open_len
+			if next_bytes <= MAX_RICH_MARKDOWN_BYTES then
+				if open_byte == nil then
+					next_blocks = current_blocks + piece.blocks
+					next_open_byte = piece.open_byte
+					next_open_len = piece.open_len
+				else
+					next_blocks, next_open_byte, next_open_len = block_count_state(piece.text, current_blocks, open_byte, open_len)
+				end
+			end
+			if next_bytes <= MAX_RICH_MARKDOWN_BYTES and next_blocks <= MAX_RICH_BLOCKS then
+				current_pieces[#current_pieces + 1] = piece.text
+				current_bytes = next_bytes
+				current_blocks = next_blocks
+				open_byte = next_open_byte
+				open_len = next_open_len
+			else
+				flush_part()
+				current_pieces[1] = piece.text
+				current_bytes = #piece.text
+				current_blocks = piece.blocks
+				open_byte = piece.open_byte
+				open_len = piece.open_len
+			end
+		end
 	end
+	flush_part()
 
 	if #parts == 0 then
 		errors.raise("ValueError", "Telegram outbound markdown produced no visible part")
 	end
 	local out = {}
 	for index, part in ipairs(parts) do
-		if part == "" or not fits(part) then
+		if part.text == "" or part.bytes > MAX_RICH_MARKDOWN_BYTES or part.blocks > MAX_RICH_BLOCKS then
 			errors.raise("ValueError", "Telegram outbound markdown part exceeds provider limit")
 		end
-		out[index] = { ordinal = index, markdown = part }
+		out[index] = { ordinal = index, markdown = part.text }
 	end
 	return out
 end
@@ -291,7 +452,8 @@ local function provider_failure(e)
 		errors.raise_channel("ChannelRejectedError", e.message, { phase = "send", code = code })
 	end
 	if errors.is(e, "TelegramTransportError") then
-		errors.raise_channel("ChannelConnectionError", e.message, { phase = "send", delivery = "not_sent" })
+		local cls = e.error_type == "TimeoutError" and "ChannelTimeoutError" or "ChannelConnectionError"
+		errors.raise_channel(cls, e.message, { phase = "send" })
 	end
 	error(e, 0)
 end
@@ -338,9 +500,9 @@ function Outbound:prepare_send(request)
 		thread = thread:with_chat("@" .. request.delivery_handle)
 	end
 	local reply = approval.provider_message_id(request.target.reply_to_message_id)
-	local parts = values.strip(request.body) ~= "" and outbound.split_rich_markdown(request.body) or {}
+	local parts = not values.is_blank(request.body) and outbound.split_rich_markdown(request.body) or values.EMPTY
 	local prepared = request.attachments and #request.attachments > 0
-		and attachments.prepare_outbound(request.attachments) or {}
+		and attachments.prepare_outbound(request.attachments) or values.EMPTY
 	local operations = {}
 	for _, part in ipairs(parts) do
 		local message = copy(request)
@@ -389,14 +551,20 @@ function Outbound:send_rich_part(thread, reply, part, attempt)
 	if reply ~= nil then
 		payload.reply_parameters = { message_id = reply }
 	end
+	local deadline_ms = bcn.monotonic_ms() + attempt.timeout_ms
 	local timeout = attempt.timeout_ms / 1000
 	local delivery_format = "markdown"
 	local ok, message = pcall(client.send_rich_message, client, payload, timeout)
 	if not ok and errors.is(message, "TelegramApiError")
 		and outbound.is_rich_markdown_rejection(message.error_code, message.message) then
+		local remaining_ms = deadline_ms - bcn.monotonic_ms()
+		if remaining_ms <= 0 then
+			errors.raise_channel("ChannelTimeoutError", "Telegram sendRichMessage deadline expired",
+				{ phase = "send", delivery = "not_sent" })
+		end
 		payload.rich_message = outbound.plain_rich_message(part.markdown)
 		delivery_format = "blocks"
-		ok, message = pcall(client.send_rich_message, client, payload, timeout)
+		ok, message = pcall(client.send_rich_message, client, payload, remaining_ms / 1000)
 	end
 	if not ok then
 		provider_failure(message)

@@ -1,7 +1,9 @@
--- What Python gave 0.3 for free: telling JSON values apart, and its string methods.
+-- JSON type checks and string helpers.
 local bcn = require "bcn"
 
 local values = {}
+
+values.EMPTY = {}
 
 local ARRAY = getmetatable(bcn.json.array())
 
@@ -49,19 +51,58 @@ function values.integer(text)
 	return digits and math.tointeger(tonumber(digits, 10))
 end
 
-local SPACE = "[%s\28-\31]"
-
-function values.strip(s)
-	return (s:gsub("^" .. SPACE .. "+", ""):gsub(SPACE .. "+$", ""))
+local function is_space_byte(b)
+	return b == 32 or (b >= 9 and b <= 13) or (b >= 28 and b <= 31)
 end
 
--- strip_newlines is s.strip("\n").
+function values.is_blank(s)
+	return s:find("[^%s\28-\31]") == nil
+end
+
+function values.strip(s)
+	local n = #s
+	if n == 0 then
+		return ""
+	end
+	local i = 1
+	while i <= n and is_space_byte(s:byte(i)) do
+		i = i + 1
+	end
+	if i > n then
+		return ""
+	end
+	local j = n
+	while j > i and is_space_byte(s:byte(j)) do
+		j = j - 1
+	end
+	if i == 1 and j == n then
+		return s
+	end
+	return s:sub(i, j)
+end
+
+-- strip_newlines trims leading and trailing '\n' bytes.
 function values.strip_newlines(s)
-	return (s:gsub("^\n+", ""):gsub("\n+$", ""))
+	local n = #s
+	local i = 1
+	while i <= n and s:byte(i) == 10 do
+		i = i + 1
+	end
+	if i > n then
+		return ""
+	end
+	local j = n
+	while j > i and s:byte(j) == 10 do
+		j = j - 1
+	end
+	if i == 1 and j == n then
+		return s
+	end
+	return s:sub(i, j)
 end
 
 function values.starts(s, prefix)
-	return s:sub(1, #prefix) == prefix
+	return s:find(prefix, 1, true) == 1
 end
 
 -- splitlines is Python's str.splitlines().
@@ -106,17 +147,22 @@ function values.count(s, sub)
 end
 
 function values.replace(s, old, new)
+	if old == "" then
+		return s
+	end
+	local first, last = s:find(old, 1, true)
+	if not first then
+		return s
+	end
 	local out, at = {}, 1
-	while true do
-		local first, last = s:find(old, at, true)
-		if not first then
-			out[#out + 1] = s:sub(at)
-			return table.concat(out)
-		end
+	while first do
 		out[#out + 1] = s:sub(at, first - 1)
 		out[#out + 1] = new
 		at = last + 1
+		first, last = s:find(old, at, true)
 	end
+	out[#out + 1] = s:sub(at)
+	return table.concat(out)
 end
 
 -- rpartition is s.rpartition(sep): before, separator, after.
@@ -144,21 +190,6 @@ function values.partition(s, sep)
 		return s, "", ""
 	end
 	return s:sub(1, first - 1), sep, s:sub(first + #sep)
-end
-
--- chars lists the characters of s, a byte each where s is not UTF-8.
-function values.chars(s)
-	local out = {}
-	if utf8.len(s) then
-		for _, code in utf8.codes(s) do
-			out[#out + 1] = utf8.char(code)
-		end
-	else
-		for i = 1, #s do
-			out[i] = s:sub(i, i)
-		end
-	end
-	return out
 end
 
 -- length is len(s) in characters.
@@ -204,6 +235,10 @@ function values.float(v)
 	return string.format("%se%s%02d", mantissa, exp < 0 and "-" or "+", math.abs(exp))
 end
 
+local function by_string(a, b)
+	return tostring(a) < tostring(b)
+end
+
 -- str is Python's str(v) for a JSON value; repr quotes strings inside containers.
 local repr
 
@@ -242,9 +277,7 @@ repr = function(v)
 		for k in pairs(v) do
 			keys[#keys + 1] = k
 		end
-		table.sort(keys, function(a, b)
-			return tostring(a) < tostring(b)
-		end)
+		table.sort(keys, by_string)
 		local items = {}
 		for i, k in ipairs(keys) do
 			items[i] = repr(k) .. ": " .. repr(v[k])

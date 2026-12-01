@@ -1,5 +1,4 @@
--- Telegram as an agent's channel: 0.3's lifespan, CHANNEL offer and listeners, as the
--- commands the agent calls.
+-- Telegram as an agent's channel.
 local bcn = require "bcn"
 local attachments = require "attachments"
 local errors = require "errors"
@@ -17,16 +16,22 @@ local function current()
 	return channel
 end
 
+local function unwrap_guard(ok, ...)
+	if not ok then
+		error(errors.message((...)), 0)
+	end
+	return ...
+end
+
 -- guard raises what fn raised as its message, so the caller's log reads it.
 local function guard(fn)
 	return function(...)
-		return (function(ok, ...)
-			if not ok then
-				error(errors.message((...)), 0)
-			end
-			return ...
-		end)(pcall(fn, ...))
+		return unwrap_guard(pcall(fn, ...))
 	end
+end
+
+local function prepare_send_call(request)
+	return current():prepare_send(request)
 end
 
 local quit = bcn.quit
@@ -39,10 +44,10 @@ end
 
 bcn.start {
 	connect = guard(function(input, options)
-		options = options or {}
+		options = options or values.EMPTY
 		-- token_env is read by the node, which hands the value over as token
 		local token = options.token
-		if token == nil or values.strip(token) == "" then
+		if token == nil or values.is_blank(token) then
 			errors.raise("ValueError", "telegram credential is missing: configure token or token_env")
 		end
 		if channel == nil or not channel.running then
@@ -61,9 +66,7 @@ bcn.start {
 		return current():backfill_provider_thread_id(provider_thread_id, kind, channel_identity)
 	end),
 	prepare_send = function(request)
-		local ok, parts = pcall(function()
-			return current():prepare_send(request)
-		end)
+		local ok, parts = pcall(prepare_send_call, request)
 		if not ok then
 			return nil, errors.detail(parts, "prepare", "not_sent")
 		end
@@ -76,7 +79,8 @@ bcn.start {
 		return send_id, out
 	end,
 	send_part = function(send_id, index, attempt)
-		local part = (sends[send_id] or {})[index]
+		local parts = sends[send_id]
+		local part = parts and parts[index]
 		if part == nil then
 			return nil, errors.channel("ChannelError", "Telegram send part is not prepared",
 				{ phase = "send", delivery = "not_sent" }).detail

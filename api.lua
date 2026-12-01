@@ -12,6 +12,8 @@ local POLL_TIMEOUT_SECONDS = 50
 local POLL_HTTP_TIMEOUT_SECONDS = 60
 local FILE_HTTP_TIMEOUT_SECONDS = 60
 local MAX_ERROR_DESCRIPTION = 256
+local ALLOWED_UPDATES = { "message", "edited_message", "callback_query" }
+local JSON_HEADERS = { ["content-type"] = "application/json" }
 
 -- api_error is TelegramApiError.
 function api.api_error(method, http_status, error_code, description, retry_after)
@@ -37,12 +39,20 @@ local function invalid(method, description)
 	error(api.api_error(method, 200, nil, description), 0)
 end
 
--- the host's transport errors are text; a deadline is the one 0.3 named apart
-local function transport_type(detail)
-	if detail:find("timed out", 1, true) then
+-- transport_type maps structured .io error codes to Telegram transport error classes.
+local function transport_type(err)
+	if errors.io_code(err) == "timeout" then
 		return "TimeoutError"
 	end
 	return "ClientError"
+end
+
+local function trim_leading_slashes(path)
+	local i, n = 1, #path
+	while i <= n and path:byte(i) == 47 do
+		i = i + 1
+	end
+	return i == 1 and path or path:sub(i)
 end
 
 local function json_value(value)
@@ -72,7 +82,7 @@ function Api:get_updates(offset)
 	local payload = {
 		limit = 100,
 		timeout = POLL_TIMEOUT_SECONDS,
-		allowed_updates = { "message", "edited_message", "callback_query" },
+		allowed_updates = ALLOWED_UPDATES,
 	}
 	if offset ~= nil then
 		payload.offset = offset
@@ -187,13 +197,13 @@ function Api:send_document(payload, path, stamp, filename, media_type, timeout)
 		timeout_ms = math.ceil(timeout * 1000),
 	})
 	if not ok then
+		local code = errors.io_code(response)
 		local detail = errors.message(response)
-		if detail == "io: the file changed after it was inspected" then
+		if code == "changed" then
 			errors.raise("ValueError", "Telegram attachment changed after preflight: " .. filename)
 		end
-		-- the host names the request in a transport failure; anything else is the file
-		if detail:find('^Post "') or detail:find("timed out", 1, true) then
-			error(api.transport_error("sendDocument", transport_type(detail), self:redact(detail)), 0)
+		if code == "timeout" or code == "transport" or code == "grant_denied" then
+			error(api.transport_error("sendDocument", transport_type(response), self:redact(detail)), 0)
 		end
 		errors.raise("OSError", self:redact(detail))
 	end
@@ -227,19 +237,18 @@ function Api:download_file(file_path, opts)
 		errors.raise("ValueError", "Telegram file_path must be non-empty")
 	end
 	local ok, result = pcall(attachments.download, {
-		url = API_BASE_URL .. "/file/bot" .. self.token .. "/" .. file_path:gsub("^/+", ""),
+		url = API_BASE_URL .. "/file/bot" .. self.token .. "/" .. trim_leading_slashes(file_path),
 		attachment_id = opts.attachment_id,
 		name = opts.name,
 		media_type = opts.media_type,
 		timeout_ms = FILE_HTTP_TIMEOUT_SECONDS * 1000,
 	})
 	if not ok then
-		local detail = errors.message(result)
-		local status = detail:match "^io: download answered (%d+)$"
-		if status then
-			error(api.api_error("downloadFile", math.tointeger(tonumber(status)), nil, "provider rejected file download"), 0)
+		if errors.io_code(result) == "http_status" and values.int(result.status) then
+			error(api.api_error("downloadFile", result.status, nil, "provider rejected file download"), 0)
 		end
-		error(api.transport_error("downloadFile", transport_type(detail), self:redact(detail)), 0)
+		local detail = errors.message(result)
+		error(api.transport_error("downloadFile", transport_type(result), self:redact(detail)), 0)
 	end
 	return result
 end
@@ -251,13 +260,13 @@ function Api:request(method, payload, timeout)
 	local ok, response = pcall(http.request, {
 		method = "POST",
 		url = API_BASE_URL .. "/bot" .. self.token .. "/" .. method,
-		headers = { ["content-type"] = "application/json" },
+		headers = JSON_HEADERS,
 		body = bcn.json.encode(payload),
 		timeout_ms = math.ceil(timeout * 1000),
 	})
 	if not ok then
 		local detail = errors.message(response)
-		error(api.transport_error(method, transport_type(detail), self:redact(detail)), 0)
+		error(api.transport_error(method, transport_type(response), self:redact(detail)), 0)
 	end
 	return self:response(method, response.status, response.body)
 end

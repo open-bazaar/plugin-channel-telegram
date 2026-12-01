@@ -27,16 +27,27 @@ local function join(parts, separator)
 end
 
 local function longest_run(text, character)
+	local target = character:byte(1)
 	local longest, current = 0, 0
 	for i = 1, #text do
-		if text:sub(i, i) == character then
+		if text:byte(i) == target then
 			current = current + 1
-			longest = math.max(longest, current)
+			if current > longest then
+				longest = current
+			end
 		else
 			current = 0
 		end
 	end
 	return longest
+end
+
+local function trim_leading_at(username)
+	local i, n = 1, #username
+	while i <= n and username:byte(i) == 64 do
+		i = i + 1
+	end
+	return i == 1 and username or username:sub(i)
 end
 
 local function quote(text)
@@ -298,13 +309,14 @@ end
 function Renderer:render_mention(value, text, text_type)
 	if text_type == "mention" then
 		local username = str(value.username)
-		if username and username:gsub("^@+", ""):lower() == self.bot_username then
+		local bare = username and trim_leading_at(username) or nil
+		if bare and bare:lower() == self.bot_username then
 			self.mentions_agent = true
 		end
 		if text ~= "" then
 			return text
 		end
-		return username and username ~= "" and "@" .. username:gsub("^@+", "") or ""
+		return username and username ~= "" and "@" .. bare or ""
 	end
 	if text_type == "text_mention" then
 		local user = value.user

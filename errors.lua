@@ -1,5 +1,4 @@
--- 0.3's exception classes as error values, and bazaar_contrib_channel's errors.py:
--- the error facts a send failure is reported with.
+-- Structured Telegram plugin errors and ChannelErrorDetail reporting.
 local errors = {}
 
 local Error = {}
@@ -8,7 +7,7 @@ Error.__tostring = function(e)
 	return e.message
 end
 
--- new(class, message, fields) is an error of the 0.3 class named class.
+-- new(class, message, fields) builds a structured error table of kind class.
 function errors.new(class, message, fields)
 	local e = fields or {}
 	e.class = class
@@ -24,7 +23,15 @@ function errors.is(e, class)
 	return getmetatable(e) == Error and (class == nil or e.class == class)
 end
 
--- class is type(error).__name__; a Lua runtime error counts as a RuntimeError.
+-- io_code returns the structured error code from a bcn.error raised by .io, or nil.
+function errors.io_code(e)
+	if type(e) == "table" and type(e.code) == "string" and e.code ~= "" then
+		return e.code
+	end
+	return nil
+end
+
+-- class returns the error class name; an unstructured Lua error counts as RuntimeError.
 function errors.class(e)
 	if getmetatable(e) == Error then
 		return e.class
@@ -32,9 +39,9 @@ function errors.class(e)
 	return "RuntimeError"
 end
 
--- message is str(error), without the position Lua puts in front of a raised string.
+-- message returns the error message without any Lua file:line prefix.
 function errors.message(e)
-	if getmetatable(e) == Error then
+	if type(e) == "table" and type(e.message) == "string" then
 		return e.message
 	end
 	return (tostring(e):gsub("^[^:\n]+:%d+: ", ""))
