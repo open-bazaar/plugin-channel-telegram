@@ -16,13 +16,14 @@ local ALLOWED_UPDATES = { "message", "edited_message", "callback_query" }
 local JSON_HEADERS = { ["content-type"] = "application/json" }
 
 -- api_error is TelegramApiError.
-function api.api_error(method, http_status, error_code, description, retry_after)
+function api.api_error(method, http_status, error_code, description, retry_after, malformed)
 	local code = error_code ~= nil and error_code or http_status
 	return errors.new("TelegramApiError", string.format("Telegram %s failed (%s): %s", method, code, description), {
 		method = method,
 		http_status = http_status,
 		error_code = error_code,
 		retry_after = retry_after,
+		malformed = malformed == true,
 	})
 end
 
@@ -36,7 +37,7 @@ function api.transport_error(method, error_type, detail)
 end
 
 local function invalid(method, description)
-	error(api.api_error(method, 200, nil, description), 0)
+	error(api.api_error(method, 200, nil, description, nil, true), 0)
 end
 
 -- transport_type maps structured .io error codes to Telegram transport error classes.
@@ -275,10 +276,10 @@ end
 function Api:response(method, http_status, raw)
 	local decoded, body = pcall(bcn.json.decode, raw)
 	if not decoded then
-		error(api.api_error(method, http_status, nil, "provider returned invalid JSON"), 0)
+		error(api.api_error(method, http_status, nil, "provider returned invalid JSON", nil, true), 0)
 	end
 	if not values.map(body) then
-		error(api.api_error(method, http_status, nil, "provider response is not an object"), 0)
+		error(api.api_error(method, http_status, nil, "provider response is not an object", nil, true), 0)
 	end
 	if body.ok == true and http_status >= 200 and http_status < 300 then
 		if not json_value(body.result) then

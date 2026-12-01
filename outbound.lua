@@ -445,6 +445,9 @@ end
 local function provider_failure(e)
 	if errors.is(e, "TelegramApiError") then
 		local code = tostring(e.error_code or e.http_status)
+		if e.malformed then
+			errors.raise_channel("ChannelError", e.message, { phase = "send", delivery = "unknown", code = code })
+		end
 		if e.retry_after ~= nil then
 			errors.raise_channel("ChannelRateLimitError", e.message,
 				{ phase = "send", code = code, retry_after = e.retry_after })
