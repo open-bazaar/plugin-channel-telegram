@@ -1,0 +1,15 @@
+name = "telegram"
+version = "0.4.0-rc.1"
+kind = "channel"
+main = "main.lua"
+description = "Telegram bots as an agent's channel."
+
+[permissions]
+network = ["api.telegram.org"]
+attachments = true
+env = ["token"]
+
+[options.token]
+type = "string"
+write_only = true
+description = "The token @BotFather gave the bot; token_env names an environment variable holding it instead."
