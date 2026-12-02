@@ -21,7 +21,7 @@
     "attachment-jpeg": "Inbound images are not yet implemented by the real driver.",
     "quote-backfill": "Current driver verifies quoted content, but does not yet assert the quiet backfill audit events.",
     "disconnect": "Connection loss is recoverable on this platform; reconnect is exercised.",
-    "card-display": "The real driver has not yet implemented approval keyboard decoding.",
+    "card-display": "Approval requests require real human input; this driver only sends peer-bot messages.",
     "card-action": "The Bot API cannot click another bot's inline keyboard."
   }
 }

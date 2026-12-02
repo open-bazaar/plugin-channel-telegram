@@ -48,7 +48,7 @@ jobs:
           ref: ${{ inputs.ref || github.sha }}
 
       - name: Run Shared Channel Acceptance (Telegram)
-        uses: open-bazaar/test-bazaar-plugin/channel@c575c8968a802341476ccbc17f62fe2ea169718f # shared channel suite
+        uses: open-bazaar/test-bazaar-plugin/channel@3fbe431f87a1846668568e6fd1730ac0856646ad # shared channel suite
         env:
           TELEGRAM_TEST_BOT_TOKEN: ${{ secrets.TELEGRAM_TEST_BOT_TOKEN }}
           TELEGRAM_DRIVER_BOT_TOKEN: ${{ secrets.TELEGRAM_DRIVER_BOT_TOKEN }}
