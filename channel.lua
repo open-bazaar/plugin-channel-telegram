@@ -130,7 +130,7 @@ function Channel:start(timeout)
 	if timeout <= 0 then
 		errors.raise("TimeoutError", "Telegram channel startup deadline expired")
 	end
-	local deadline = bcn.now() + timeout * 1000
+	local deadline = bcn.monotonic_ms() + timeout * 1000
 	self.stopping = false
 	self.topic_display_names = {}
 	self.reviews = {}
@@ -142,7 +142,7 @@ function Channel:start(timeout)
 		local backoff = 1.0
 		local bot
 		while true do
-			local remaining = (deadline - bcn.now()) / 1000
+			local remaining = (deadline - bcn.monotonic_ms()) / 1000
 			if remaining <= 0 then
 				errors.raise("TimeoutError", "Telegram channel startup deadline expired")
 			end
@@ -155,7 +155,7 @@ function Channel:start(timeout)
 				error(result, 0)
 			end
 			local delay = retry_delay(result, backoff)
-			if bcn.now() + delay * 1000 >= deadline then
+			if bcn.monotonic_ms() + delay * 1000 >= deadline then
 				error(result, 0)
 			end
 			backoff = math.min(backoff * 2, MAX_RECONNECT_DELAY_SECONDS)
@@ -171,7 +171,7 @@ function Channel:start(timeout)
 		self.bot_id = bot_id
 		self.bot_username = values.str(username) and username or nil
 		self.bot_first_name = first_name
-		if deadline - bcn.now() <= 0 then
+		if deadline - bcn.monotonic_ms() <= 0 then
 			errors.raise("TimeoutError", "Telegram channel startup deadline expired")
 		end
 		self.running = true

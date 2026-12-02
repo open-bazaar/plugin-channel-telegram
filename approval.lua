@@ -123,27 +123,21 @@ local function resolve(pending, result)
 	end
 end
 
--- await waits for pending's decision until deadline_ms; nil once it has passed.
-local function await(pending, deadline_ms)
-	local remaining = deadline_ms - now_ms()
-	if remaining <= 0 then
-		return nil
-	end
-	local waiter = {}
-	pending.waiter = waiter
-	local timer = bcn.timeout(remaining, function()
+-- await waits for pending's decision until a callback resolves it or stop() settles it.
+local function await(pending)
+	while pending.result == nil do
+		local waiter = {}
+		pending.waiter = waiter
+		bcn.wait(waiter)
 		if pending.waiter == waiter then
 			pending.waiter = nil
-			bcn.wakeup(waiter)
 		end
-	end)
-	bcn.wait(waiter)
-	timer.cancel()
+	end
 	return pending.result
 end
 
 function Approval:stop(timeout)
-	local deadline = now_ms() + timeout * 1000
+	local deadline = bcn.monotonic_ms() + timeout * 1000
 	self.stopping = true
 	local decided_at_ms = now_ms()
 	for _, pending in pairs(self.pending_approvals) do
@@ -161,8 +155,8 @@ function Approval:stop(timeout)
 	end
 	self.pending_approvals = {}
 	self.approval_tokens_by_request = {}
-	self:join(math.max(0, deadline - now_ms()))
-	channel.Channel.stop(self, math.max(0, deadline - now_ms()) / 1000)
+	self:join(math.max(0, deadline - bcn.monotonic_ms()))
+	channel.Channel.stop(self, math.max(0, deadline - bcn.monotonic_ms()) / 1000)
 end
 
 function Approval:request_approval(request, timeout_ms)
@@ -185,7 +179,6 @@ function Approval:request_approval(request, timeout_ms)
 	end
 
 	local reply_to_message_id = approval.provider_message_id(request.target.reply_to_message_id)
-	local started_ms = now_ms()
 	local token = token_urlsafe()
 	local text = self:approval_markdown(request)
 	local pending = {
@@ -230,10 +223,7 @@ function Approval:request_approval(request, timeout_ms)
 			errors.raise("ValueError", "Telegram approval prompt message correlation mismatch")
 		end
 		pending.prompt_message_id = provider_prompt_message_id
-		if pending.result ~= nil then
-			return pending.result
-		end
-		return await(pending, started_ms + timeout_ms)
+		return await(pending)
 	end)
 	if self.pending_approvals[token] == pending then
 		self.pending_approvals[token] = nil
@@ -243,18 +233,6 @@ function Approval:request_approval(request, timeout_ms)
 	end
 	if not ok then
 		error(result, 0)
-	end
-	if result == nil then
-		-- let the deadline expire the in-flight approval request
-		self:remember_resolved(token, "rejected")
-		self:close_approval_card(pending, TEXT["approval.feedback.cancelled"])
-		return {
-			request_id = request_id,
-			decision = "rejected",
-			scope = "once",
-			decided_at_ms = now_ms(),
-			reason = "timeout",
-		}
 	end
 	return result
 end

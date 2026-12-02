@@ -11,6 +11,8 @@ local API_BASE_URL = "https://api.telegram.org"
 local POLL_TIMEOUT_SECONDS = 50
 local POLL_HTTP_TIMEOUT_SECONDS = 60
 local FILE_HTTP_TIMEOUT_SECONDS = 60
+local CONNECT_TIMEOUT_MS = 10000
+local FILE_READ_TIMEOUT_MS = 60000
 local MAX_ERROR_DESCRIPTION = 256
 local ALLOWED_UPDATES = { "message", "edited_message", "callback_query" }
 local JSON_HEADERS = { ["content-type"] = "application/json" }
@@ -186,6 +188,7 @@ function Api:send_document(payload, path, stamp, filename, media_type, timeout)
 	if timeout <= 0 then
 		errors.raise("TimeoutError", "Telegram sendDocument deadline expired")
 	end
+	local timeout_ms = math.ceil(timeout * 1000)
 	local ok, response = pcall(attachments.upload, {
 		path = path,
 		url = API_BASE_URL .. "/bot" .. self.token .. "/sendDocument",
@@ -195,7 +198,8 @@ function Api:send_document(payload, path, stamp, filename, media_type, timeout)
 		name = filename,
 		content_type = media_type,
 		stamp = stamp,
-		timeout_ms = math.ceil(timeout * 1000),
+		timeout_ms = timeout_ms,
+		connect_timeout_ms = math.min(timeout_ms, CONNECT_TIMEOUT_MS),
 	})
 	if not ok then
 		local code = errors.io_code(response)
@@ -242,7 +246,8 @@ function Api:download_file(file_path, opts)
 		attachment_id = opts.attachment_id,
 		name = opts.name,
 		media_type = opts.media_type,
-		timeout_ms = FILE_HTTP_TIMEOUT_SECONDS * 1000,
+		connect_timeout_ms = CONNECT_TIMEOUT_MS,
+		read_timeout_ms = FILE_READ_TIMEOUT_MS,
 	})
 	if not ok then
 		if errors.io_code(result) == "http_status" and values.int(result.status) then
@@ -258,12 +263,14 @@ function Api:request(method, payload, timeout)
 	if timeout <= 0 then
 		errors.raise("TimeoutError", "Telegram " .. method .. " deadline expired")
 	end
+	local timeout_ms = math.ceil(timeout * 1000)
 	local ok, response = pcall(http.request, {
 		method = "POST",
 		url = API_BASE_URL .. "/bot" .. self.token .. "/" .. method,
 		headers = JSON_HEADERS,
 		body = bcn.json.encode(payload),
-		timeout_ms = math.ceil(timeout * 1000),
+		timeout_ms = timeout_ms,
+		connect_timeout_ms = math.min(timeout_ms, CONNECT_TIMEOUT_MS),
 	})
 	if not ok then
 		local detail = errors.message(response)
