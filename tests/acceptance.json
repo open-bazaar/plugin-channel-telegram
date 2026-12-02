@@ -1,0 +1,27 @@
+{
+  "openings": [
+    "topic",
+    "root"
+  ],
+  "scenarios": [
+    "reply",
+    "long-message",
+    "attachment-out",
+    "topic-inheritance",
+    "direct-secret",
+    "attachment-file",
+    "topic-reply",
+    "edit",
+    "dm",
+    "quote",
+    "reconnect"
+  ],
+  "unavailable": {
+    "attachment-png": "Inbound images are not yet implemented by the real driver.",
+    "attachment-jpeg": "Inbound images are not yet implemented by the real driver.",
+    "quote-backfill": "Current driver verifies quoted content, but does not yet assert the quiet backfill audit events.",
+    "disconnect": "Connection loss is recoverable on this platform; reconnect is exercised.",
+    "card-display": "The real driver has not yet implemented approval keyboard decoding.",
+    "card-action": "The Bot API cannot click another bot's inline keyboard."
+  }
+}
