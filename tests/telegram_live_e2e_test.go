@@ -197,6 +197,16 @@ func flattenRich(v any) string {
 		}
 		return sb.String()
 	case map[string]any:
+		if val["type"] == "mention" {
+			if label := flattenRich(val["text"]); label != "" {
+				return label
+			}
+			username, _ := val["username"].(string)
+			if username != "" {
+				return "@" + strings.TrimPrefix(username, "@")
+			}
+			return ""
+		}
 		var sb strings.Builder
 		for k, item := range val {
 			if k == "type" {
