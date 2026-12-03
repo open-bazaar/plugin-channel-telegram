@@ -759,46 +759,9 @@ function channel.text_projection(message)
 	return nil, "message", values.EMPTY
 end
 
-function channel.explicitly_mentions_current_bot(text, entities, bot_id, bot_username_lower, bot_at_username)
-	if #entities == 0 then
-		return false
-	end
-	for _, entity in ipairs(entities) do
-		if values.map(entity) then
-			local entity_type = entity.type
-			if entity_type == "text_mention" then
-				local user = entity.user
-				if values.map(user) and user.id == bot_id then
-					return true
-				end
-			elseif entity_type == "mention" or entity_type == "bot_command" then
-				local entity_text = channel.utf16_entity_text(text, entity)
-				if entity_text ~= nil then
-					if entity_type == "mention" then
-						if bot_at_username ~= "" and entity_text:lower() == bot_at_username then
-							return true
-						end
-					else
-						local _, separator, target = values.rpartition(entity_text, "@")
-						if separator ~= "" and bot_username_lower ~= "" and target:lower() == bot_username_lower then
-							return true
-						end
-					end
-				end
-			end
-		end
-	end
-	return false
-end
-
--- utf16_entity_text is the text an entity covers, counted in UTF-16 code units as
--- Telegram counts them; nil when it splits a surrogate pair or runs past the end.
-function channel.utf16_entity_text(text, entity)
+local function utf16_entity_text_validated(text, entity)
 	local offset, length = entity.offset, entity.length
 	if not values.int(offset) or offset < 0 or not values.int(length) or length <= 0 then
-		return nil
-	end
-	if not utf8.len(text) then
 		return nil
 	end
 	local target_end = offset + length
@@ -831,6 +794,52 @@ function channel.utf16_entity_text(text, entity)
 		return nil
 	end
 	return text:sub(first, stop - 1)
+end
+
+function channel.explicitly_mentions_current_bot(text, entities, bot_id, bot_username_lower, bot_at_username)
+	if #entities == 0 then
+		return false
+	end
+	local utf8_checked, utf8_valid = false, false
+	for _, entity in ipairs(entities) do
+		if values.map(entity) then
+			local entity_type = entity.type
+			if entity_type == "text_mention" then
+				local user = entity.user
+				if values.map(user) and user.id == bot_id then
+					return true
+				end
+			elseif entity_type == "mention" or entity_type == "bot_command" then
+				if not utf8_checked then
+					utf8_checked = true
+					utf8_valid = utf8.len(text) ~= nil
+				end
+				local entity_text = utf8_valid and utf16_entity_text_validated(text, entity) or nil
+				if entity_text ~= nil then
+					if entity_type == "mention" then
+						if bot_at_username ~= "" and entity_text:lower() == bot_at_username then
+							return true
+						end
+					else
+						local _, separator, target = values.rpartition(entity_text, "@")
+						if separator ~= "" and bot_username_lower ~= "" and target:lower() == bot_username_lower then
+							return true
+						end
+					end
+				end
+			end
+		end
+	end
+	return false
+end
+
+-- utf16_entity_text is the text an entity covers, counted in UTF-16 code units as
+-- Telegram counts them; nil when it splits a surrogate pair or runs past the end.
+function channel.utf16_entity_text(text, entity)
+	if not utf8.len(text) then
+		return nil
+	end
+	return utf16_entity_text_validated(text, entity)
 end
 
 return channel
