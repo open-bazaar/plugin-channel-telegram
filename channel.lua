@@ -372,16 +372,15 @@ function Channel:presentation(chat, target_kind, topic_id, topic_presentation)
 end
 
 -- activation decides whether a message is addressed to this bot, and whether it is old.
-function Channel:activation(message, content, bot_id, bot_username, provider_time_s)
-	local use_cached = self.bot_at_username ~= nil and (self.bot_username or "") == bot_username
+function Channel:activation(message, content, bot_id, provider_time_s)
 	local explicit_mention = content.rich_mentions_agent
-		or (#content.entities > 0 and channel.explicitly_mentions_current_bot(
+		or channel.explicitly_mentions_current_bot(
 			content.body,
 			content.entities,
 			bot_id,
-			use_cached and self.bot_username_lower or bot_username,
-			use_cached and self.bot_at_username or nil
-		))
+			self.bot_username_lower,
+			self.bot_at_username
+		)
 	local reply = message.reply_to_message
 	local reply_to_current_bot = false
 	if values.map(reply) then
@@ -401,7 +400,7 @@ end
 local CHAT_TYPES = { private = true, group = true, supergroup = true }
 
 -- read_message reads a message update, or names the reason it was filtered.
-function Channel:read_message(message, bot_id, bot_username, edited)
+function Channel:read_message(message, bot_id, edited)
 	local provider_sender = message.from
 	if values.map(provider_sender) and provider_sender.id == bot_id then
 		return "current_bot_message"
@@ -431,7 +430,7 @@ function Channel:read_message(message, bot_id, bot_username, edited)
 
 	local topic_presentation = self:topic_presentation(message, chat_id, topic_id)
 
-	local content = self:content(message, bot_id, bot_username)
+	local content = self:content(message)
 	if content == nil then
 		return "unsupported_message_content"
 	end
@@ -450,12 +449,11 @@ end
 
 function Channel:handle_message(message, update_id, edited)
 	local bot_id = self.bot_id
-	local bot_username = self.bot_username or ""
 	if bot_id == nil then
 		errors.raise("RuntimeError", "Telegram bot identity is not initialized")
 	end
 
-	local update = self:read_message(message, bot_id, bot_username, edited)
+	local update = self:read_message(message, bot_id, edited)
 	if type(update) == "string" then
 		self:publish("channel.update.filtered", { update_id = update_id, reason = update })
 		return
@@ -465,7 +463,7 @@ function Channel:handle_message(message, update_id, edited)
 	local target_kind = update.chat_type == "private" and "dm" or "group"
 	local presentation = self:presentation(update.chat, target_kind, update.topic_id, update.topic_presentation)
 	local sender = self:sender(message)
-	local activation = self:activation(message, update.content, bot_id, bot_username, update.provider_time_s)
+	local activation = self:activation(message, update.content, bot_id, update.provider_time_s)
 	local reply = message.reply_to_message
 
 	local approved = false
@@ -573,12 +571,10 @@ function Channel:queue_reply_backfill(reply, update_id, thread, target_kind, pre
 	if topic_id == nil or topic_id ~= thread.topic_id then
 		return nil
 	end
-	local bot_id = self.bot_id
-	local bot_username = self.bot_username or ""
-	if bot_id == nil then
+	if self.bot_id == nil then
 		errors.raise("RuntimeError", "Telegram bot identity is not initialized")
 	end
-	local content = self:content(reply, bot_id, bot_username)
+	local content = self:content(reply)
 	if content == nil then
 		return tostring(provider_message_id)
 	end
@@ -624,15 +620,13 @@ function Channel:queue_reply_backfill(reply, update_id, thread, target_kind, pre
 	return tostring(provider_message_id)
 end
 
-function Channel:content(message, bot_id, bot_username)
+function Channel:content(message)
 	local body, message_type, entities = channel.text_projection(message)
 	local rich_message = message.rich_message
 	local rich_mentions_agent = false
 	local has_rich_message = values.map(rich_message)
 	if has_rich_message then
-		local renderer = (self.renderer ~= nil and self.bot_id == bot_id and (self.bot_username or "") == bot_username)
-			and self.renderer or markdown.renderer(bot_id, bot_username)
-		local rich_view = renderer:render(rich_message)
+		local rich_view = self.renderer:render(rich_message)
 		rich_mentions_agent = rich_view.mentions_agent
 		if body == nil then
 			body = rich_view.body
@@ -765,13 +759,9 @@ function channel.text_projection(message)
 	return nil, "message", values.EMPTY
 end
 
-function channel.explicitly_mentions_current_bot(text, entities, bot_id, bot_username, at_name)
+function channel.explicitly_mentions_current_bot(text, entities, bot_id, bot_username_lower, bot_at_username)
 	if #entities == 0 then
 		return false
-	end
-	local name = at_name ~= nil and bot_username or bot_username:lower()
-	if at_name == nil then
-		at_name = name ~= "" and ("@" .. name) or ""
 	end
 	for _, entity in ipairs(entities) do
 		if values.map(entity) then
@@ -785,12 +775,12 @@ function channel.explicitly_mentions_current_bot(text, entities, bot_id, bot_use
 				local entity_text = channel.utf16_entity_text(text, entity)
 				if entity_text ~= nil then
 					if entity_type == "mention" then
-						if at_name ~= "" and entity_text:lower() == at_name then
+						if bot_at_username ~= "" and entity_text:lower() == bot_at_username then
 							return true
 						end
 					else
 						local _, separator, target = values.rpartition(entity_text, "@")
-						if separator ~= "" and name ~= "" and target:lower() == name then
+						if separator ~= "" and bot_username_lower ~= "" and target:lower() == bot_username_lower then
 							return true
 						end
 					end

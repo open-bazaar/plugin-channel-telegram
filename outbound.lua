@@ -10,91 +10,12 @@ local outbound = {}
 local MAX_RICH_MARKDOWN_BYTES <const> = 32768
 local MAX_RICH_BLOCKS <const> = 500
 
--- space_width returns the byte width (1..3) of a Python/bcn.text Unicode space at
--- line[pos], or 0 when line[pos] does not start one.
-local function space_width(line, pos, n)
-	local b = line:byte(pos)
-	if b == nil then
-		return 0
-	end
-	if b < 0x80 then
-		if b == 32 or (b >= 9 and b <= 13) or (b >= 28 and b <= 31) then
-			return 1
-		end
-		return 0
-	end
-	if b == 0xC2 then
-		if pos + 1 <= n then
-			local b2 = line:byte(pos + 1)
-			if b2 == 0x85 or b2 == 0xA0 then
-				return 2
-			end
-		end
-		return 0
-	end
-	if pos + 2 <= n then
-		if b == 0xE2 then
-			local b2, b3 = line:byte(pos + 1, pos + 2)
-			if b2 == 0x80 then
-				if (b3 >= 0x80 and b3 <= 0x8A) or b3 == 0xA8 or b3 == 0xA9 or b3 == 0xAF then
-					return 3
-				end
-			elseif b2 == 0x81 and b3 == 0x9F then
-				return 3
-			end
-		elseif b == 0xE3 then
-			local b2, b3 = line:byte(pos + 1, pos + 2)
-			if b2 == 0x80 and b3 == 0x80 then
-				return 3
-			end
-		elseif b == 0xE1 then
-			local b2, b3 = line:byte(pos + 1, pos + 2)
-			if b2 == 0x9A and b3 == 0x80 then
-				return 3
-			end
-		end
-	end
-	return 0
-end
-
-local function first_non_space(line)
-	local n = #line
-	local i = line:find("[^%s\28-\31]")
-	while i ~= nil do
-		if line:byte(i) < 0x80 then
-			return i
-		end
-		local w = space_width(line, i, n)
-		if w == 0 then
-			return i
-		end
-		i = line:find("[^%s\28-\31]", i + w)
-	end
-	return nil
-end
-
-local function rest_is_blank(line, pos)
-	local n = #line
-	local i = line:find("[^%s\28-\31]", pos)
-	while i ~= nil do
-		if line:byte(i) < 0x80 then
-			return false
-		end
-		local w = space_width(line, i, n)
-		if w == 0 then
-			return false
-		end
-		i = line:find("[^%s\28-\31]", i + w)
-	end
-	return true
-end
-
 -- fence returns the opening fence byte ('`' or '~'), run length (>= 3), and the byte
 -- position immediately after the fence run; nil if line does not open a fence.
 local function fence(line, first)
 	local i = first
 	if i == nil then
-		i = first_non_space(line)
+		i = bcn.text.first_non_space(line)
 	end
 	if i == nil then
 		return nil
@@ -115,7 +36,7 @@ local function fence(line, first)
 	return b, len, j
 end
 
--- list_item matches 0.3's ^\s*(?:[-*+]|\d+[.)])\s starting at the known first non-space byte.
+-- list_item matches Markdown ordered/unordered list markers starting at the known first non-space byte.
 local function list_item(line, first)
 	local n = #line
 	local b = line:byte(first)
@@ -139,7 +60,7 @@ local function list_item(line, first)
 	else
 		return false
 	end
-	return space_width(line, after, n) > 0
+	return bcn.text.is_space_at(line, after)
 end
 
 -- only_byte reports whether line[start_pos..end_pos] is non-empty and all byte b.
@@ -158,7 +79,7 @@ local function only_byte(text, b, start_pos, end_pos)
 end
 
 local function step_block_count(line, count, open_byte, open_len)
-	local first = first_non_space(line)
+	local first = bcn.text.first_non_space(line)
 	if first == nil then
 		if open_byte ~= nil then
 			return count, open_byte, open_len
@@ -167,7 +88,7 @@ local function step_block_count(line, count, open_byte, open_len)
 	end
 	local fbyte, flen, rest_pos = fence(line, first)
 	if open_byte ~= nil then
-		if fbyte == open_byte and flen >= open_len and rest_is_blank(line, rest_pos) then
+		if fbyte == open_byte and flen >= open_len and bcn.text.first_non_space(line, rest_pos) == nil then
 			return count, nil, 0
 		end
 		return count, open_byte, open_len
@@ -206,7 +127,7 @@ local function markdown_blocks(markdown)
 	local details_depth = 0
 
 	for _, line in ipairs(bcn.text.splitlines(markdown)) do
-		local first = first_non_space(line)
+		local first = bcn.text.first_non_space(line)
 		local blank = first == nil
 		if fence_byte == nil then
 			if not blank then
@@ -223,7 +144,7 @@ local function markdown_blocks(markdown)
 			while j <= n and line:byte(j) == fence_byte do
 				j = j + 1
 			end
-			if j - first >= fence_length and (j > n or space_width(line, j, n) > 0) then
+			if j - first >= fence_length and (j > n or bcn.text.is_space_at(line, j)) then
 				fence_byte = nil
 				fence_length = 0
 			end
