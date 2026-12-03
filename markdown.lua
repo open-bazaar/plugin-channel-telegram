@@ -40,17 +40,11 @@ local function join3(a, b, c, sep)
 	return a .. sep .. b .. sep .. c
 end
 
-local function longest_run(text, character)
-	local target = character:byte(1)
-	local longest, current = 0, 0
-	for i = 1, #text do
-		if text:byte(i) == target then
-			current = current + 1
-			if current > longest then
-				longest = current
-			end
-		else
-			current = 0
+local function longest_backtick_run(text)
+	local longest = 0
+	for run in text:gmatch("`+") do
+		if #run > longest then
+			longest = #run
 		end
 	end
 	return longest
@@ -143,7 +137,7 @@ function Renderer:render_block(block, depth)
 			return ""
 		end
 		local language = str(block.language) or ""
-		local fence = string.rep("`", math.max(3, longest_run(text, "`") + 1))
+		local fence = string.rep("`", math.max(3, longest_backtick_run(text) + 1))
 		return fence .. language .. "\n" .. text .. "\n" .. fence
 	end
 	if block_type == "footer" then
@@ -402,7 +396,7 @@ function Renderer:render_text(value, depth)
 		if text == "" then
 			return ""
 		end
-		local fence = string.rep("`", math.max(1, longest_run(text, "`") + 1))
+		local fence = string.rep("`", math.max(1, longest_backtick_run(text) + 1))
 		return fence .. text .. fence
 	end
 	if text_type == "url" then

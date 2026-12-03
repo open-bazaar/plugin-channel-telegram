@@ -29,7 +29,7 @@ function values.map(v)
 	return type(v) == "table" and not bcn.json.is_array(v)
 end
 
--- truthy is Python's bool(v) for a JSON value.
+-- truthy checks whether a JSON value is non-empty and non-zero.
 function values.truthy(v)
 	if values.null(v) or v == false or v == "" or v == 0 then
 		return false
@@ -40,7 +40,7 @@ function values.truthy(v)
 	return true
 end
 
--- integer is Python's int(text): an optional sign and decimal digits.
+-- integer parses an optional sign and decimal digits.
 function values.integer(text)
 	if type(text) ~= "string" then
 		return nil

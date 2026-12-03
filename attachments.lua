@@ -90,14 +90,14 @@ local function nested_blocks(block, remaining)
 	if not has_blocks and not has_items then
 		return nil
 	end
+	if not has_items then
+		return block.blocks
+	end
 	local nested = {}
 	if has_blocks then
 		for _, b in ipairs(block.blocks) do
 			nested[#nested + 1] = b
 		end
-	end
-	if not has_items then
-		return nested
 	end
 	for _, item in ipairs(items) do
 		if remaining[1] <= 0 then

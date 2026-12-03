@@ -93,7 +93,7 @@ function Approval:join(ms)
 	end
 	local co = coroutine.running()
 	tasks.waiter = co
-	local delay = math.min(math.ceil(ms), bcn.timer_max_delay_ms or math.huge)
+	local delay = math.min(math.ceil(ms), bcn.timer_max_delay_ms)
 	bcn.sleep(delay, co)
 	if tasks.waiter == co then
 		tasks.waiter = nil
@@ -440,15 +440,10 @@ function approval.callback_action(data)
 end
 
 local function markdown_fence(value)
-	local longest, current = 0, 0
-	for i = 1, #value do
-		if value:byte(i) == 96 then
-			current = current + 1
-			if current > longest then
-				longest = current
-			end
-		else
-			current = 0
+	local longest = 0
+	for run in value:gmatch("`+") do
+		if #run > longest then
+			longest = #run
 		end
 	end
 	return string.rep("`", math.max(3, longest + 1))
