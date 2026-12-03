@@ -10,32 +10,16 @@ local outbound = {}
 local MAX_RICH_MARKDOWN_BYTES = 32768
 local MAX_RICH_BLOCKS = 500
 
-local function is_space_byte(b)
-	return b == 32 or (b >= 9 and b <= 13) or (b >= 28 and b <= 31)
-end
-
 local function is_lua_ws(b)
 	return b == 32 or (b >= 9 and b <= 13)
 end
 
 local function first_non_space(line)
-	local n = #line
-	for i = 1, n do
-		if not is_space_byte(line:byte(i)) then
-			return i
-		end
-	end
-	return nil
+	return line:find("[^%s\28-\31]")
 end
 
 local function rest_is_blank(line, pos)
-	local n = #line
-	for i = pos, n do
-		if not is_space_byte(line:byte(i)) then
-			return false
-		end
-	end
-	return true
+	return line:find("[^%s\28-\31]", pos) == nil
 end
 
 -- fence returns the opening fence byte ('`' or '~'), run length (>= 3), and the byte
@@ -116,7 +100,7 @@ end
 local function block_count_state(markdown, count, open_byte, open_len)
 	count = count or 0
 	open_len = open_len or 0
-	for _, line in ipairs(values.splitlines(markdown)) do
+	for _, line in ipairs(bcn.text.splitlines(markdown)) do
 		count, open_byte, open_len = step_block_count(line, count, open_byte, open_len)
 	end
 	return count, open_byte, open_len
@@ -128,7 +112,7 @@ local function markdown_blocks(markdown)
 	local fence_length = 0
 	local details_depth = 0
 
-	for _, line in ipairs(values.splitlines(markdown)) do
+	for _, line in ipairs(bcn.text.splitlines(markdown)) do
 		local first = first_non_space(line)
 		local blank = first == nil
 		if fence_byte == nil then
@@ -193,33 +177,19 @@ local function split_utf8_text(text, byte_limit)
 	end
 	local parts = {}
 	if utf8.len(text) then
-		local chunk_start = 1
-		local prev_pos = 1
-		local first_code = true
-		for pos in utf8.codes(text) do
-			if not first_code then
-				local char_size = pos - prev_pos
-				if char_size > byte_limit then
-					errors.raise("ValueError", "Telegram markdown contains an oversized character")
-				end
-				if pos - chunk_start > byte_limit then
-					parts[#parts + 1] = text:sub(chunk_start, prev_pos - 1)
-					chunk_start = prev_pos
-				end
+		local pos = 1
+		while pos <= n do
+			local stop = pos + byte_limit
+			if stop > n + 1 then
+				parts[#parts + 1] = text:sub(pos, n)
+				break
 			end
-			prev_pos = pos
-			first_code = false
-		end
-		local last_size = n + 1 - prev_pos
-		if last_size > byte_limit then
-			errors.raise("ValueError", "Telegram markdown contains an oversized character")
-		end
-		if n + 1 - chunk_start > byte_limit then
-			parts[#parts + 1] = text:sub(chunk_start, prev_pos - 1)
-			chunk_start = prev_pos
-		end
-		if chunk_start <= n then
-			parts[#parts + 1] = text:sub(chunk_start, n)
+			local cut = stop <= n and utf8.offset(text, 0, stop) or (n + 1)
+			if cut <= pos then
+				errors.raise("ValueError", "Telegram markdown contains an oversized character")
+			end
+			parts[#parts + 1] = text:sub(pos, cut - 1)
+			pos = cut
 		end
 	else
 		local pos = 1
@@ -233,11 +203,11 @@ local function split_utf8_text(text, byte_limit)
 end
 
 local function split_oversized_block(block)
-	local lines = values.splitlines(block)
+	local lines = bcn.text.splitlines(block)
 	if #lines >= 3 then
 		local fbyte, flen = fence(lines[1])
 		if fbyte ~= nil then
-			local closing = values.strip(lines[#lines])
+			local closing = bcn.text.trim(lines[#lines])
 			if #closing >= flen and only_byte(closing, fbyte) then
 				local prefix = lines[1] .. "\n"
 				local suffix = "\n" .. lines[#lines]
@@ -315,8 +285,8 @@ function outbound.split_rich_markdown(markdown)
 	if not values.str(markdown) then
 		errors.raise("TypeError", "Telegram outbound markdown must be text")
 	end
-	if values.is_blank(markdown) then
-		return {}
+	if bcn.text.is_blank(markdown) then
+		return values.EMPTY
 	end
 
 	local pieces = {}
@@ -495,7 +465,10 @@ end
 -- prepare_send is the parts of request: {send(attempt), message, idempotent}.
 function Outbound:prepare_send(request)
 	local thread = identity.parse_provider_thread_id(request.target.thread_id)
-	if tostring(thread.bot_id) ~= self:get_identity().id then
+	if self.bot_id == nil then
+		errors.raise("RuntimeError", "Telegram bot identity is not initialized")
+	end
+	if thread.bot_id ~= self.bot_id then
 		errors.raise_channel("ChannelRejectedError", "Telegram outbound route belongs to another bot",
 			{ phase = "prepare" })
 	end
@@ -503,14 +476,14 @@ function Outbound:prepare_send(request)
 		thread = thread:with_chat("@" .. request.delivery_handle)
 	end
 	local reply = approval.provider_message_id(request.target.reply_to_message_id)
-	local parts = not values.is_blank(request.body) and outbound.split_rich_markdown(request.body) or values.EMPTY
+	local parts = outbound.split_rich_markdown(request.body)
 	local prepared = request.attachments and #request.attachments > 0
 		and attachments.prepare_outbound(request.attachments) or values.EMPTY
 	local operations = {}
 	for _, part in ipairs(parts) do
 		local message = copy(request)
 		message.body = part.markdown
-		message.attachments = {}
+		message.attachments = values.EMPTY
 		if part.ordinal ~= 1 then
 			message.target = copy(request.target)
 			message.target.reply_to_message_id = nil
@@ -538,7 +511,7 @@ function Outbound:prepare_send(request)
 			message = message,
 		}
 	end
-	return operations
+	return operations, prepared
 end
 
 function Outbound:send_rich_part(thread, reply, part, attempt)

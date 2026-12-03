@@ -11,51 +11,40 @@ local CALLBACK_PREFIX = "bcn"
 local CALLBACK_ANSWER_TIMEOUT_SECONDS = 10.0
 local RESOLVED_TOKEN_LIMIT = 256
 
-local TEXT = {
-	["approval.action.command_execution"] = "command execution",
-	["approval.action.file_change"] = "file change",
-	["approval.action.permissions"] = "permissions",
-	["approval.button.approve"] = "✅ Approve",
-	["approval.button.reject"] = "❎ Reject",
-	["approval.callback.already_approved"] = "Already approved",
-	["approval.callback.already_rejected"] = "Already rejected",
-	["approval.callback.approved"] = "Approved",
-	["approval.callback.invalid"] = "Approval is no longer valid",
-	["approval.callback.rejected"] = "Rejected",
-	["approval.callback.sender_mismatch"] = "This approval belongs to another user",
-	["approval.callback.unknown_action"] = "Unknown approval action",
-	["approval.card.status.approved"] = "Approved",
-	["approval.card.status.rejected"] = "Rejected",
-	["approval.feedback.approved"] = "Action approved",
-	["approval.feedback.cancelled"] = "Action rejected: the approval request was cancelled",
-	["approval.feedback.channel_stopped"] = "Action rejected: the Telegram channel stopped",
-	["approval.feedback.rejected"] = "Action rejected",
+local KNOWN_ACTIONS = {
+	command_execution = true,
+	file_change = true,
+	permissions = true,
+}
+
+local DETAIL_KEYS = {
+	"reason",
+	"command",
+	"grant_root",
+	"cwd",
+	"tool_name",
+	"tool_input",
+	"permissions",
 }
 
 local function resolved_callback_text(state)
 	if state == "approved" then
-		return TEXT["approval.callback.already_approved"]
+		return bcn.locale.t("approval.callback.already_approved")
 	end
 	if state == "rejected" then
-		return TEXT["approval.callback.already_rejected"]
+		return bcn.locale.t("approval.callback.already_rejected")
 	end
-	return TEXT["approval.callback.invalid"]
+	return bcn.locale.t("approval.callback.invalid")
 end
 
-local BASE64URL = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
-
--- token_urlsafe is secrets.token_urlsafe(12): 12 random bytes, base64url.
-local function token_urlsafe()
-	local hex = bcn.sha256(bcn.uuid.v7() .. bcn.uuid.v7())
-	local out = {}
-	for i = 1, 24, 6 do
-		local n = tonumber(hex:sub(i, i + 5), 16)
-		for shift = 18, 0, -6 do
-			local index = (n >> shift) & 63
-			out[#out + 1] = BASE64URL:sub(index + 1, index + 1)
-		end
+local function format_detail_value(v)
+	if type(v) == "string" then
+		return v
 	end
-	return table.concat(out)
+	if type(v) == "table" then
+		return bcn.json.encode(v)
+	end
+	return tostring(v)
 end
 
 local function now_ms()
@@ -102,16 +91,13 @@ function Approval:join(ms)
 	if tasks.n == 0 or ms <= 0 then
 		return
 	end
-	local waiter = {}
-	tasks.waiter = waiter
-	local timer = bcn.timeout(ms, function()
-		if tasks.waiter == waiter then
-			tasks.waiter = nil
-			bcn.wakeup(waiter)
-		end
-	end)
-	bcn.wait(waiter)
-	timer.cancel()
+	local co = coroutine.running()
+	tasks.waiter = co
+	local delay = math.min(math.ceil(ms), bcn.timer_max_delay_ms or math.huge)
+	bcn.sleep(delay, co)
+	if tasks.waiter == co then
+		tasks.waiter = nil
+	end
 end
 
 local function resolve(pending, result)
@@ -125,11 +111,11 @@ end
 
 -- await waits for pending's decision until a callback resolves it or stop() settles it.
 local function await(pending)
+	local co = coroutine.running()
 	while pending.result == nil do
-		local waiter = {}
-		pending.waiter = waiter
-		bcn.wait(waiter)
-		if pending.waiter == waiter then
+		pending.waiter = co
+		bcn.wait(co)
+		if pending.waiter == co then
 			pending.waiter = nil
 		end
 	end
@@ -150,7 +136,7 @@ function Approval:stop(timeout)
 				decided_at_ms = decided_at_ms,
 				reason = "channel_stopped",
 			})
-			self:close_approval_card(pending, TEXT["approval.feedback.channel_stopped"])
+			self:close_approval_card(pending, bcn.locale.t("approval.feedback.channel_stopped"))
 		end
 	end
 	self.pending_approvals = {}
@@ -179,7 +165,7 @@ function Approval:request_approval(request, timeout_ms)
 	end
 
 	local reply_to_message_id = approval.provider_message_id(request.target.reply_to_message_id)
-	local token = token_urlsafe()
+	local token = bcn.random_token(12)
 	local text = self:approval_markdown(request)
 	local pending = {
 		request_id = request_id,
@@ -200,8 +186,8 @@ function Approval:request_approval(request, timeout_ms)
 		reply_markup = {
 			inline_keyboard = {
 				{
-					{ text = TEXT["approval.button.approve"], callback_data = CALLBACK_PREFIX .. ":approve:" .. token },
-					{ text = TEXT["approval.button.reject"], callback_data = CALLBACK_PREFIX .. ":reject:" .. token },
+					{ text = "✅ " .. bcn.locale.t("approval.approve"), callback_data = CALLBACK_PREFIX .. ":approve:" .. token },
+					{ text = "❎ " .. bcn.locale.t("approval.deny"), callback_data = CALLBACK_PREFIX .. ":reject:" .. token },
 				},
 			},
 		},
@@ -289,7 +275,7 @@ function Approval:handle_callback_query(callback_query)
 
 	local decision, token = approval.callback_action(callback_query.data)
 	if decision == nil then
-		self:reject_callback(query_id, "unsupported_callback_query", TEXT["approval.callback.unknown_action"], nil)
+		self:reject_callback(query_id, "unsupported_callback_query", bcn.locale.t("approval.callback.unknown_action"), nil)
 		return
 	end
 	local pending = self.pending_approvals[token]
@@ -302,12 +288,12 @@ function Approval:handle_callback_query(callback_query)
 	local message = callback_query.message
 	local sender = callback_query.from
 	if not values.map(message) or not values.map(sender) then
-		self:reject_callback(query_id, "invalid_approval_callback", TEXT["approval.callback.invalid"], pending)
+		self:reject_callback(query_id, "invalid_approval_callback", bcn.locale.t("approval.callback.invalid"), pending)
 		return
 	end
 	local message_id, reason, text_key = self:callback_route(pending, message, sender)
 	if message_id == nil then
-		self:reject_callback(query_id, reason, TEXT[text_key], pending)
+		self:reject_callback(query_id, reason, bcn.locale.t(text_key), pending)
 		return
 	end
 
@@ -341,9 +327,9 @@ end
 
 function Approval:complete_approval_resolution(pending, query_id, message_id, decision)
 	local approved = decision == "approved"
-	self:answer_callback(query_id, TEXT[approved and "approval.callback.approved" or "approval.callback.rejected"])
+	self:answer_callback(query_id, bcn.locale.t(approved and "approval.callback.approved" or "approval.callback.rejected"))
 	self:edit_approval_message(pending, message_id,
-		TEXT[approved and "approval.feedback.approved" or "approval.feedback.rejected"])
+		bcn.locale.t(approved and "approval.feedback.approved" or "approval.feedback.rejected"))
 end
 
 local HANDLED = { TelegramApiError = true, TelegramTransportError = true, TimeoutError = true, ValueError = true }
@@ -440,9 +426,8 @@ function approval.callback_action(data)
 	if not values.str(data) then
 		return nil
 	end
-	local prefix, separator, rest = values.partition(data, ":")
-	local action, separator2, token = values.partition(rest, ":")
-	if prefix ~= CALLBACK_PREFIX or separator == "" or separator2 == "" or token == "" then
+	local action, token = data:match("^bcn:([^:]+):(.+)$")
+	if token == nil then
 		return nil
 	end
 	if action == "approve" then
@@ -469,37 +454,28 @@ local function markdown_fence(value)
 	return string.rep("`", math.max(3, longest + 1))
 end
 
-local DETAILS = {
-	{ "reason", "" },
-	{ "command", "Command: " },
-	{ "grant_root", "Grant root: " },
-	{ "cwd", "Working directory: " },
-	{ "tool_name", "Tool: " },
-	{ "tool_input", "Input: " },
-	{ "permissions", "Permissions: " },
-}
-
-local ACTIONS = {
-	command_execution = "command execution",
-	file_change = "file change",
-	permissions = "permissions",
-}
-
 function Approval:approval_markdown(request)
-	local action = ACTIONS[request.approval.action] or request.approval.action:gsub("_", " ")
-	local details = request.approval.details or {}
+	local raw_action = request.approval.action
+	local action = KNOWN_ACTIONS[raw_action]
+		and bcn.locale.t("approval.action." .. raw_action)
+		or raw_action:gsub("_", " ")
+	local details = request.approval.details or values.EMPTY
 	local lines = {}
-	for _, item in ipairs(DETAILS) do
-		local key, label = item[1], item[2]
+	for i = 1, #DETAIL_KEYS do
+		local key = DETAIL_KEYS[i]
 		if values.truthy(details[key]) then
-			lines[#lines + 1] = label .. values.str_of(details[key])
+			local raw = format_detail_value(details[key])
+			lines[#lines + 1] = key == "reason"
+				and raw
+				or bcn.locale.t("approval.detail." .. key, { Value = raw })
 		end
 	end
-	local description = values.strip(table.concat(lines, "\n"))
+	local description = bcn.text.trim(table.concat(lines, "\n"))
 	if values.length(description) > 4000 then
 		description = values.prefix(description, 3999) .. "…"
 	end
-	local text = "## Approval required\n\n**Action:** " .. action
+	local text = "## " .. bcn.locale.t("approval.title") .. "\n\n"
+		.. bcn.locale.t("approval.prompt.action", { Action = action })
 	if description ~= "" then
 		local fence = markdown_fence(description)
 		text = text .. "\n\n" .. fence .. "\n" .. description .. "\n" .. fence

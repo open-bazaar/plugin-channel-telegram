@@ -66,11 +66,15 @@ local Api = {}
 Api.__index = Api
 
 function api.new(token)
-	return setmetatable({ token = token }, Api)
+	return setmetatable({
+		token = token,
+		bot_url = API_BASE_URL .. "/bot" .. token .. "/",
+		file_url = API_BASE_URL .. "/file/bot" .. token .. "/",
+	}, Api)
 end
 
 function Api:redact(text)
-	return values.prefix(values.replace(text, self.token, "<redacted>"), MAX_ERROR_DESCRIPTION)
+	return values.prefix(bcn.text.replace(text, self.token, "<redacted>"), MAX_ERROR_DESCRIPTION)
 end
 
 function Api:get_me(timeout)
@@ -180,7 +184,7 @@ function Api:send_document(payload, path, stamp, filename, media_type, timeout)
 		elseif type(value) == "boolean" then
 			fields[name] = value and "true" or "false"
 		elseif type(value) == "string" or type(value) == "number" then
-			fields[name] = values.str_of(value)
+			fields[name] = tostring(value)
 		else
 			errors.raise("TypeError", "Telegram multipart field has unsupported value: " .. name)
 		end
@@ -191,7 +195,7 @@ function Api:send_document(payload, path, stamp, filename, media_type, timeout)
 	local timeout_ms = math.ceil(timeout * 1000)
 	local ok, response = pcall(attachments.upload, {
 		path = path,
-		url = API_BASE_URL .. "/bot" .. self.token .. "/sendDocument",
+		url = self.bot_url .. "sendDocument",
 		method = "POST",
 		field = "document",
 		fields = fields,
@@ -242,7 +246,7 @@ function Api:download_file(file_path, opts)
 		errors.raise("ValueError", "Telegram file_path must be non-empty")
 	end
 	local ok, result = pcall(attachments.download, {
-		url = API_BASE_URL .. "/file/bot" .. self.token .. "/" .. trim_leading_slashes(file_path),
+		url = self.file_url .. trim_leading_slashes(file_path),
 		attachment_id = opts.attachment_id,
 		name = opts.name,
 		media_type = opts.media_type,
@@ -266,7 +270,7 @@ function Api:request(method, payload, timeout)
 	local timeout_ms = math.ceil(timeout * 1000)
 	local ok, response = pcall(http.request, {
 		method = "POST",
-		url = API_BASE_URL .. "/bot" .. self.token .. "/" .. method,
+		url = self.bot_url .. method,
 		headers = JSON_HEADERS,
 		body = bcn.json.encode(payload),
 		timeout_ms = timeout_ms,

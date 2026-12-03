@@ -1,3 +1,4 @@
+local bcn = require "bcn"
 local files = require "bcn.attachments"
 local errors = require "errors"
 local values = require "values"
@@ -69,16 +70,15 @@ local function media_source(block, message_label)
 		end
 		return source_from_file(selected, "photo", "photo-" .. message_label .. ".jpg", "image/jpeg")
 	end
-	local key = values.str_of(block_type)
-	local media = RICH_MEDIA[key]
+	local media = values.str(block_type) and RICH_MEDIA[block_type] or nil
 	if media == nil then
 		return nil
 	end
-	local value = block[key]
+	local value = block[block_type]
 	if not values.map(value) then
 		return nil
 	end
-	return source_from_file(value, key, key .. "-" .. message_label .. "." .. media[1], media[2])
+	return source_from_file(value, block_type, block_type .. "-" .. message_label .. "." .. media[1], media[2])
 end
 
 -- nested_blocks gathers the blocks nested under this one, spending the budget on its
@@ -233,31 +233,57 @@ local function open_outbound_file(attachment)
 	return file
 end
 
--- prepare_outbound checks each attachment before anything is sent.
-function attachments.prepare_outbound(list)
-	local prepared = {}
+function attachments.release_stamps(prepared)
+	if prepared == nil then
+		return
+	end
+	for i = 1, #prepared do
+		local item = prepared[i]
+		if item.stamp ~= nil then
+			local stamp = item.stamp
+			item.stamp = nil
+			pcall(files.release, stamp)
+		end
+	end
+end
+
+local function prepare_outbound_inner(list, prepared)
 	for _, attachment in ipairs(list) do
 		if attachment.name:find("[\r\n]") then
 			errors.raise("ValueError",
-				"Telegram attachment filename contains a line break: " .. values.repr(attachment.name))
+				"Telegram attachment filename contains a line break: " .. bcn.json.encode(attachment.name))
 		end
-		local media_type = attachment.media_type or "application/octet-stream"
+		local media_type = attachment.media_type
+		if not values.str(media_type) or media_type == "" then
+			local guessed = bcn.mime.type(attachment.name)
+			media_type = guessed ~= "" and guessed or "application/octet-stream"
+		end
 		if media_type:find("[\r\n]") then
 			errors.raise("ValueError", "Telegram attachment media type contains a line break: " .. attachment.name)
 		end
 		local file = open_outbound_file(attachment)
-		if attachment.size_bytes ~= nil and file.size_bytes ~= attachment.size_bytes then
-			errors.raise("ValueError", "Telegram attachment size does not match its descriptor: " .. attachment.name)
-		end
-		if attachment.sha256 ~= nil and file.sha256 ~= attachment.sha256 then
-			errors.raise("ValueError", "Telegram attachment digest does not match its descriptor: " .. attachment.name)
-		end
 		prepared[#prepared + 1] = {
 			descriptor = attachment,
 			media_type = media_type,
 			size_bytes = file.size_bytes,
 			stamp = file.stamp,
 		}
+		if attachment.size_bytes ~= nil and file.size_bytes ~= attachment.size_bytes then
+			errors.raise("ValueError", "Telegram attachment size does not match its descriptor: " .. attachment.name)
+		end
+		if attachment.sha256 ~= nil and file.sha256 ~= attachment.sha256 then
+			errors.raise("ValueError", "Telegram attachment digest does not match its descriptor: " .. attachment.name)
+		end
+	end
+end
+
+-- prepare_outbound checks each attachment before anything is sent.
+function attachments.prepare_outbound(list)
+	local prepared = table.create(#list, 0)
+	local ok, err = pcall(prepare_outbound_inner, list, prepared)
+	if not ok then
+		attachments.release_stamps(prepared)
+		error(err, 0)
 	end
 	return prepared
 end

@@ -1,3 +1,4 @@
+local bcn = require "bcn"
 local values = require "values"
 
 local markdown = {}
@@ -16,14 +17,18 @@ local TEXT_WRAPPERS = {
 	marked = { "==", "==" },
 }
 
-local function join(parts, separator)
-	local out = {}
-	for _, part in ipairs(parts) do
-		if part ~= "" then
-			out[#out + 1] = part
-		end
+local function join2(a, b, sep)
+	if a == "" then
+		return b
 	end
-	return table.concat(out, separator)
+	if b == "" then
+		return a
+	end
+	return a .. sep .. b
+end
+
+local function join3(a, b, c, sep)
+	return join2(join2(a, b, sep), c, sep)
 end
 
 local function longest_run(text, character)
@@ -55,7 +60,7 @@ local function quote(text)
 		return ""
 	end
 	local lines = {}
-	for i, line in ipairs(values.splitlines(text)) do
+	for i, line in ipairs(bcn.text.splitlines(text)) do
 		lines[i] = line ~= "" and "> " .. line or ">"
 	end
 	return table.concat(lines, "\n")
@@ -82,7 +87,7 @@ function Renderer:render(rich_message)
 	self.remaining_blocks = MAX_RICH_BLOCKS
 	self.mentions_agent = false
 	local blocks = rich_message.blocks
-	local body = values.list(blocks) and values.strip(self:render_blocks(blocks, 0)) or ""
+	local body = values.list(blocks) and self:render_blocks(blocks, 0) or ""
 	return { body = body, mentions_agent = self.mentions_agent }
 end
 
@@ -97,7 +102,7 @@ function Renderer:render_blocks(blocks, depth)
 		end
 		if values.map(block) then
 			self.remaining_blocks = self.remaining_blocks - 1
-			local part = values.strip(self:render_block(block, depth + 1))
+			local part = bcn.text.trim(self:render_block(block, depth + 1))
 			if part ~= "" then
 				rendered[#rendered + 1] = part
 			end
@@ -168,7 +173,7 @@ function Renderer:render_block(block, depth)
 	if block_type == "collage" or block_type == "slideshow" then
 		local content = self:render_blocks(block.blocks, depth)
 		local caption = self:render_caption(block.caption, depth)
-		return join({ content, caption }, "\n\n")
+		return join2(content, caption, "\n\n")
 	end
 	if block_type == "table" then
 		return self:render_table(block, depth)
@@ -191,7 +196,7 @@ function Renderer:render_block(block, depth)
 	local text = self:render_text(block.text, depth)
 	local nested = self:render_blocks(block.blocks, depth)
 	local caption = self:render_caption(block.caption, depth)
-	return join({ text, nested, caption }, "\n\n")
+	return join3(text, nested, caption, "\n\n")
 end
 
 -- render_list renders a list, indenting whatever each item holds under its label.
@@ -218,7 +223,7 @@ function Renderer:render_list(block, depth)
 			if content == "" then
 				lines[#lines + 1] = label
 			else
-				local content_lines = values.splitlines(content)
+				local content_lines = bcn.text.splitlines(content)
 				lines[#lines + 1] = label .. " " .. content_lines[1]
 				for i = 2, #content_lines do
 					lines[#lines + 1] = "  " .. content_lines[i]
@@ -236,11 +241,11 @@ function Renderer:render_map(block, depth)
 	if values.map(location) then
 		local latitude, longitude = location.latitude, location.longitude
 		if values.number(latitude) and values.number(longitude) then
-			map_text = "[Map: " .. values.str_of(latitude) .. ", " .. values.str_of(longitude) .. "]"
+			map_text = "[Map: " .. tostring(latitude) .. ", " .. tostring(longitude) .. "]"
 		end
 	end
 	local caption = self:render_caption(block.caption, depth)
-	return join({ map_text, caption }, "\n\n")
+	return join2(map_text, caption, "\n\n")
 end
 
 function Renderer:render_table(block, depth)
@@ -260,7 +265,7 @@ function Renderer:render_table(block, depth)
 				if not values.map(cell) then
 					rendered_row[#rendered_row + 1] = ""
 				else
-					rendered_row[#rendered_row + 1] = values.replace(self:render_text(cell.text, depth), "|", "\\|")
+					rendered_row[#rendered_row + 1] = bcn.text.replace(self:render_text(cell.text, depth), "|", "\\|")
 				end
 			end
 			if #rendered_row > 0 then
@@ -376,7 +381,7 @@ function Renderer:render_text(value, depth)
 	if text_type == "mention" or text_type == "text_mention" or text_type == "bot_command" then
 		return self:render_mention(value, text, text_type)
 	end
-	local wrapper = TEXT_WRAPPERS[values.str_of(text_type)]
+	local wrapper = values.str(text_type) and TEXT_WRAPPERS[text_type] or nil
 	if wrapper then
 		return text ~= "" and wrapper[1] .. text .. wrapper[2] or ""
 	end

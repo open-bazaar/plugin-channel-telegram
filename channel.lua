@@ -34,7 +34,7 @@ local function retry_delay(e, backoff)
 end
 
 local function safe_display_name(value)
-	if not values.str(value) or values.is_blank(value) or value:find("]", 1, true) then
+	if not values.str(value) or bcn.text.is_blank(value) or value:find("]", 1, true) then
 		return nil
 	end
 	if utf8.len(value) then
@@ -74,8 +74,10 @@ function Channel.init(self, input, token)
 	self.running = false
 	self.api = nil
 	self.bot_id = nil
+	self.bot_id_str = nil
 	self.bot_username = nil
 	self.bot_first_name = nil
+	self.identity_table = nil
 	self.typing = {}
 	self.topic_display_names = {}
 	self.reviews = {}
@@ -103,13 +105,10 @@ function Channel:deliver(message)
 end
 
 function Channel:get_identity()
-	if self.bot_id == nil or self.bot_first_name == nil then
+	if self.identity_table == nil then
 		errors.raise("RuntimeError", "Telegram bot identity is not initialized")
 	end
-	return {
-		id = tostring(self.bot_id),
-		name = self.bot_username and self.bot_username .. "(" .. self.bot_first_name .. ")" or self.bot_first_name,
-	}
+	return self.identity_table
 end
 
 function Channel:forget_review(event)
@@ -169,8 +168,13 @@ function Channel:start(timeout)
 			errors.raise("ValueError", "Telegram getMe returned an invalid bot identity")
 		end
 		self.bot_id = bot_id
+		self.bot_id_str = tostring(bot_id)
 		self.bot_username = values.str(username) and username or nil
 		self.bot_first_name = first_name
+		self.identity_table = {
+			id = self.bot_id_str,
+			name = self.bot_username and self.bot_username .. "(" .. first_name .. ")" or first_name,
+		}
 		if deadline - bcn.monotonic_ms() <= 0 then
 			errors.raise("TimeoutError", "Telegram channel startup deadline expired")
 		end
@@ -189,8 +193,10 @@ function Channel:start(timeout)
 		self.typing = {}
 		self.api = nil
 		self.bot_id = nil
+		self.bot_id_str = nil
 		self.bot_username = nil
 		self.bot_first_name = nil
+		self.identity_table = nil
 		error(err, 0)
 	end
 end
@@ -202,8 +208,10 @@ function Channel:stop(_)
 	self.typing = {}
 	self.api = nil
 	self.bot_id = nil
+	self.bot_id_str = nil
 	self.bot_username = nil
 	self.bot_first_name = nil
+	self.identity_table = nil
 end
 
 local TYPING = {
@@ -260,13 +268,16 @@ function Channel:dm_address(request)
 	if chat_id == nil then
 		return nil
 	end
-	local thread = identity.new(values.integer(self:get_identity().id), chat_id, 0)
+	if self.bot_id == nil or self.bot_id_str == nil then
+		errors.raise("RuntimeError", "Telegram bot identity is not initialized")
+	end
+	local thread = identity.new(self.bot_id, chat_id, 0)
 	return {
 		channel_session_id = thread:channel_session_id(),
 		thread_id = thread:session_id(),
 		provider_thread_id = thread:provider_thread_id(),
 		delivery_handle = request.sender_kind == "agent" and request.sender_name or nil,
-		channel_identity = self:get_identity().id,
+		channel_identity = self.bot_id_str,
 	}
 end
 
@@ -494,7 +505,7 @@ function Channel:group_review(main)
 	if review ~= nil then
 		return review
 	end
-	local session = bcn.call(".agent." .. bcn.instance.agent, "channel_session", main:channel_session_id(),
+	local session = bcn.call(self.agent_addr, "channel_session", main:channel_session_id(),
 		main:session_id())
 	if session == nil then
 		return nil
@@ -523,7 +534,7 @@ function Channel:group_message(main, chat, sender)
 		target_presentation = presentation,
 		mentions_agent = true,
 		notifies_runtime = true,
-		attachments = {},
+		attachments = values.EMPTY,
 		message_type = "text",
 		metadata = { telegram_event_type = "group", sender_kind = sender.kind },
 	}

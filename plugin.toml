@@ -4,6 +4,10 @@ kind = "channel"
 main = "main.lua"
 description = "Telegram bots as an agent's channel."
 
+[locales]
+en = "locales/en.json"
+zh-CN = "locales/zh-CN.json"
+
 [permissions]
 network = ["api.telegram.org"]
 attachments = true
