@@ -45,8 +45,10 @@ end
 
 local quit = bcn.quit
 bcn.quit = function()
-	for send_id in pairs(sends) do
-		release_send(send_id)
+	local pending = sends
+	sends = {}
+	for _, entry in pairs(pending) do
+		attachments.release_stamps(entry.prepared)
 	end
 	if channel ~= nil then
 		channel:stop(5)

@@ -3,8 +3,8 @@ local values = require "values"
 
 local markdown = {}
 
-local MAX_RICH_BLOCKS = 500
-local MAX_RICH_DEPTH = 16
+local MAX_RICH_BLOCKS <const> = 500
+local MAX_RICH_DEPTH <const> = 16
 
 local TEXT_WRAPPERS = {
 	bold = { "**", "**" },
@@ -28,7 +28,16 @@ local function join2(a, b, sep)
 end
 
 local function join3(a, b, c, sep)
-	return join2(join2(a, b, sep), c, sep)
+	if a == "" then
+		return join2(b, c, sep)
+	end
+	if b == "" then
+		return join2(a, c, sep)
+	end
+	if c == "" then
+		return a .. sep .. b
+	end
+	return a .. sep .. b .. sep .. c
 end
 
 local function longest_run(text, character)
@@ -59,8 +68,9 @@ local function quote(text)
 	if text == "" then
 		return ""
 	end
-	local lines = {}
-	for i, line in ipairs(bcn.text.splitlines(text)) do
+	local lines = bcn.text.splitlines(text)
+	for i = 1, #lines do
+		local line = lines[i]
 		lines[i] = line ~= "" and "> " .. line or ">"
 	end
 	return table.concat(lines, "\n")
@@ -285,13 +295,15 @@ function Renderer:render_table(block, depth)
 			row[i] = ""
 		end
 	end
-	local separator = {}
+	local separator = table.create(width, 0)
 	for i = 1, width do
 		separator[i] = "---"
 	end
-	local lines = { "| " .. table.concat(rows[1], " | ") .. " |", "| " .. table.concat(separator, " | ") .. " |" }
+	local lines = table.create(#rows + 1, 0)
+	lines[1] = "| " .. table.concat(rows[1], " | ") .. " |"
+	lines[2] = "| " .. table.concat(separator, " | ") .. " |"
 	for i = 2, #rows do
-		lines[#lines + 1] = "| " .. table.concat(rows[i], " | ") .. " |"
+		lines[i + 1] = "| " .. table.concat(rows[i], " | ") .. " |"
 	end
 	local caption = self:render_text(block.caption, depth)
 	local rendered = table.concat(lines, "\n")
@@ -355,8 +367,9 @@ function Renderer:render_text(value, depth)
 		return value
 	end
 	if values.list(value) then
-		local parts = {}
-		for i = 1, math.min(#value, 500) do
+		local count = math.min(#value, 500)
+		local parts = table.create(count, 0)
+		for i = 1, count do
 			parts[i] = self:render_text(value[i], depth + 1)
 		end
 		return table.concat(parts)
@@ -426,8 +439,9 @@ function Renderer:plain_text(value, depth)
 		return value
 	end
 	if values.list(value) then
-		local parts = {}
-		for i = 1, math.min(#value, 500) do
+		local count = math.min(#value, 500)
+		local parts = table.create(count, 0)
+		for i = 1, count do
 			parts[i] = self:plain_text(value[i], depth + 1)
 		end
 		return table.concat(parts)

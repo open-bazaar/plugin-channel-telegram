@@ -7,13 +7,13 @@ local values = require "values"
 
 local api = {}
 
-local API_BASE_URL = "https://api.telegram.org"
-local POLL_TIMEOUT_SECONDS = 50
-local POLL_HTTP_TIMEOUT_SECONDS = 60
-local FILE_HTTP_TIMEOUT_SECONDS = 60
-local CONNECT_TIMEOUT_MS = 10000
-local FILE_READ_TIMEOUT_MS = 60000
-local MAX_ERROR_DESCRIPTION = 256
+local API_BASE_URL <const> = "https://api.telegram.org"
+local POLL_TIMEOUT_SECONDS <const> = 50
+local POLL_HTTP_TIMEOUT_SECONDS <const> = 60
+local FILE_HTTP_TIMEOUT_SECONDS <const> = 60
+local CONNECT_TIMEOUT_MS <const> = 10000
+local FILE_READ_TIMEOUT_MS <const> = 60000
+local MAX_ERROR_DESCRIPTION <const> = 256
 local ALLOWED_UPDATES = { "message", "edited_message", "callback_query" }
 local JSON_HEADERS = { ["content-type"] = "application/json" }
 

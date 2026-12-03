@@ -7,8 +7,8 @@ local values = require "values"
 
 local outbound = {}
 
-local MAX_RICH_MARKDOWN_BYTES = 32768
-local MAX_RICH_BLOCKS = 500
+local MAX_RICH_MARKDOWN_BYTES <const> = 32768
+local MAX_RICH_BLOCKS <const> = 500
 
 local function is_lua_ws(b)
 	return b == 32 or (b >= 9 and b <= 13)
@@ -216,8 +216,9 @@ local function split_oversized_block(block)
 					errors.raise("ValueError", "Telegram code fence exceeds provider limit")
 				end
 				local content = table.concat(lines, "\n", 2, #lines - 1)
-				local out = {}
-				for i, part in ipairs(split_utf8_text(content, budget)) do
+				local chunks = split_utf8_text(content, budget)
+				local out = table.create(#chunks, 0)
+				for i, part in ipairs(chunks) do
 					out[i] = prefix .. part .. suffix
 				end
 				return out
@@ -364,7 +365,7 @@ function outbound.split_rich_markdown(markdown)
 	if #parts == 0 then
 		errors.raise("ValueError", "Telegram outbound markdown produced no visible part")
 	end
-	local out = {}
+	local out = table.create(#parts, 0)
 	for index, part in ipairs(parts) do
 		if part.text == "" or part.bytes > MAX_RICH_MARKDOWN_BYTES or part.blocks > MAX_RICH_BLOCKS then
 			errors.raise("ValueError", "Telegram outbound markdown part exceeds provider limit")
@@ -479,7 +480,7 @@ function Outbound:prepare_send(request)
 	local parts = outbound.split_rich_markdown(request.body)
 	local prepared = request.attachments and #request.attachments > 0
 		and attachments.prepare_outbound(request.attachments) or values.EMPTY
-	local operations = {}
+	local operations = table.create(#parts + #prepared, 0)
 	for _, part in ipairs(parts) do
 		local message = copy(request)
 		message.body = part.markdown

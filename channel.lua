@@ -9,8 +9,8 @@ local values = require "values"
 
 local channel = {}
 
-local MAX_RECONNECT_DELAY_SECONDS = 30.0
-local TYPING_REQUEST_TIMEOUT_SECONDS = 10.0
+local MAX_RECONNECT_DELAY_SECONDS <const> = 30.0
+local TYPING_REQUEST_TIMEOUT_SECONDS <const> = 10.0
 
 function channel.audit_error(e)
 	local kind

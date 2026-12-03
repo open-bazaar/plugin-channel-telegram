@@ -5,9 +5,9 @@ local values = require "values"
 
 local attachments = {}
 
-local MAX_UPLOAD_BYTES = 50 * 1024 * 1024
-local MAX_RICH_BLOCKS = 500
-local MAX_RICH_DEPTH = 16
+local MAX_UPLOAD_BYTES <const> = 50 * 1024 * 1024
+local MAX_RICH_BLOCKS <const> = 500
+local MAX_RICH_DEPTH <const> = 16
 local RICH_MEDIA = {
 	video = { "mp4", "video/mp4" },
 	animation = { "mp4", "video/mp4" },
@@ -187,7 +187,10 @@ end
 -- inbound is each source as an inbound attachment; the agent fetches it once the
 -- conversation is let in, by its file_id.
 function attachments.inbound(sources)
-	local out = {}
+	if #sources == 0 then
+		return values.EMPTY
+	end
+	local out = table.create(#sources, 0)
 	for i, s in ipairs(sources) do
 		out[i] = { name = s.name, kind = s.kind, state = "ready", media_type = s.media_type, ref = s.file_id }
 	end

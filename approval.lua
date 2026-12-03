@@ -7,9 +7,9 @@ local values = require "values"
 
 local approval = {}
 
-local CALLBACK_PREFIX = "bcn"
-local CALLBACK_ANSWER_TIMEOUT_SECONDS = 10.0
-local RESOLVED_TOKEN_LIMIT = 256
+local CALLBACK_PREFIX <const> = "bcn"
+local CALLBACK_ANSWER_TIMEOUT_SECONDS <const> = 10.0
+local RESOLVED_TOKEN_LIMIT <const> = 256
 
 local KNOWN_ACTIONS = {
 	command_execution = true,
