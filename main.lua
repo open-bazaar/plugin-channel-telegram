@@ -34,8 +34,22 @@ local function prepare_send_call(request)
 	return current():prepare_send(request)
 end
 
+local function release_send(send_id)
+	local entry = sends[send_id]
+	if entry == nil then
+		return
+	end
+	sends[send_id] = nil
+	attachments.release_stamps(entry.prepared)
+end
+
 local quit = bcn.quit
 bcn.quit = function()
+	local pending = sends
+	sends = {}
+	for _, entry in pairs(pending) do
+		attachments.release_stamps(entry.prepared)
+	end
 	if channel ~= nil then
 		channel:stop(5)
 	end
@@ -47,7 +61,7 @@ bcn.start {
 		options = options or values.EMPTY
 		-- token_env is read by the node, which hands the value over as token
 		local token = options.token
-		if token == nil or values.is_blank(token) then
+		if token == nil or bcn.text.is_blank(token) then
 			errors.raise("ValueError", "telegram credential is missing: configure token or token_env")
 		end
 		if channel == nil or not channel.running then
@@ -66,21 +80,21 @@ bcn.start {
 		return current():backfill_provider_thread_id(provider_thread_id, kind, channel_identity)
 	end),
 	prepare_send = function(request)
-		local ok, parts = pcall(prepare_send_call, request)
+		local ok, parts, prepared = pcall(prepare_send_call, request)
 		if not ok then
 			return nil, errors.detail(parts, "prepare", "not_sent")
 		end
 		local send_id = bcn.uuid.v7()
-		sends[send_id] = parts
-		local out = {}
+		sends[send_id] = { parts = parts, prepared = prepared }
+		local out = table.create(#parts, 0)
 		for i, part in ipairs(parts) do
 			out[i] = { kind = part.message ~= nil and "message" or "upload", message = part.message, idempotent = part.idempotent == true }
 		end
 		return send_id, out
 	end,
 	send_part = function(send_id, index, attempt)
-		local parts = sends[send_id]
-		local part = parts and parts[index]
+		local entry = sends[send_id]
+		local part = entry and entry.parts[index]
 		if part == nil then
 			return nil, errors.channel("ChannelError", "Telegram send part is not prepared",
 				{ phase = "send", delivery = "not_sent" }).detail
@@ -93,7 +107,7 @@ bcn.start {
 		return receipt
 	end,
 	release = function(send_id)
-		sends[send_id] = nil
+		release_send(send_id)
 	end,
 	request_approval = guard(function(request, timeout_ms)
 		return current():request_approval(request, timeout_ms)

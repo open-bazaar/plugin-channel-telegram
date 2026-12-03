@@ -9,8 +9,8 @@ local values = require "values"
 
 local channel = {}
 
-local MAX_RECONNECT_DELAY_SECONDS = 30.0
-local TYPING_REQUEST_TIMEOUT_SECONDS = 10.0
+local MAX_RECONNECT_DELAY_SECONDS <const> = 30.0
+local TYPING_REQUEST_TIMEOUT_SECONDS <const> = 10.0
 
 function channel.audit_error(e)
 	local kind
@@ -34,7 +34,7 @@ local function retry_delay(e, backoff)
 end
 
 local function safe_display_name(value)
-	if not values.str(value) or values.is_blank(value) or value:find("]", 1, true) then
+	if not values.str(value) or bcn.text.is_blank(value) or value:find("]", 1, true) then
 		return nil
 	end
 	if utf8.len(value) then
@@ -74,8 +74,13 @@ function Channel.init(self, input, token)
 	self.running = false
 	self.api = nil
 	self.bot_id = nil
+	self.bot_id_str = nil
 	self.bot_username = nil
+	self.bot_username_lower = nil
+	self.bot_at_username = nil
 	self.bot_first_name = nil
+	self.identity_table = nil
+	self.renderer = nil
 	self.typing = {}
 	self.topic_display_names = {}
 	self.reviews = {}
@@ -103,13 +108,10 @@ function Channel:deliver(message)
 end
 
 function Channel:get_identity()
-	if self.bot_id == nil or self.bot_first_name == nil then
+	if self.identity_table == nil then
 		errors.raise("RuntimeError", "Telegram bot identity is not initialized")
 	end
-	return {
-		id = tostring(self.bot_id),
-		name = self.bot_username and self.bot_username .. "(" .. self.bot_first_name .. ")" or self.bot_first_name,
-	}
+	return self.identity_table
 end
 
 function Channel:forget_review(event)
@@ -130,7 +132,7 @@ function Channel:start(timeout)
 	if timeout <= 0 then
 		errors.raise("TimeoutError", "Telegram channel startup deadline expired")
 	end
-	local deadline = bcn.now() + timeout * 1000
+	local deadline = bcn.monotonic_ms() + timeout * 1000
 	self.stopping = false
 	self.topic_display_names = {}
 	self.reviews = {}
@@ -142,7 +144,7 @@ function Channel:start(timeout)
 		local backoff = 1.0
 		local bot
 		while true do
-			local remaining = (deadline - bcn.now()) / 1000
+			local remaining = (deadline - bcn.monotonic_ms()) / 1000
 			if remaining <= 0 then
 				errors.raise("TimeoutError", "Telegram channel startup deadline expired")
 			end
@@ -155,7 +157,7 @@ function Channel:start(timeout)
 				error(result, 0)
 			end
 			local delay = retry_delay(result, backoff)
-			if bcn.now() + delay * 1000 >= deadline then
+			if bcn.monotonic_ms() + delay * 1000 >= deadline then
 				error(result, 0)
 			end
 			backoff = math.min(backoff * 2, MAX_RECONNECT_DELAY_SECONDS)
@@ -169,9 +171,17 @@ function Channel:start(timeout)
 			errors.raise("ValueError", "Telegram getMe returned an invalid bot identity")
 		end
 		self.bot_id = bot_id
+		self.bot_id_str = tostring(bot_id)
 		self.bot_username = values.str(username) and username or nil
+		self.bot_username_lower = self.bot_username and self.bot_username:lower() or ""
+		self.bot_at_username = self.bot_username_lower ~= "" and ("@" .. self.bot_username_lower) or ""
 		self.bot_first_name = first_name
-		if deadline - bcn.now() <= 0 then
+		self.identity_table = {
+			id = self.bot_id_str,
+			name = self.bot_username and self.bot_username .. "(" .. first_name .. ")" or first_name,
+		}
+		self.renderer = markdown.renderer(bot_id, self.bot_username or "")
+		if deadline - bcn.monotonic_ms() <= 0 then
 			errors.raise("TimeoutError", "Telegram channel startup deadline expired")
 		end
 		self.running = true
@@ -189,8 +199,13 @@ function Channel:start(timeout)
 		self.typing = {}
 		self.api = nil
 		self.bot_id = nil
+		self.bot_id_str = nil
 		self.bot_username = nil
+		self.bot_username_lower = nil
+		self.bot_at_username = nil
 		self.bot_first_name = nil
+		self.identity_table = nil
+		self.renderer = nil
 		error(err, 0)
 	end
 end
@@ -202,8 +217,13 @@ function Channel:stop(_)
 	self.typing = {}
 	self.api = nil
 	self.bot_id = nil
+	self.bot_id_str = nil
 	self.bot_username = nil
+	self.bot_username_lower = nil
+	self.bot_at_username = nil
 	self.bot_first_name = nil
+	self.identity_table = nil
+	self.renderer = nil
 end
 
 local TYPING = {
@@ -260,13 +280,16 @@ function Channel:dm_address(request)
 	if chat_id == nil then
 		return nil
 	end
-	local thread = identity.new(values.integer(self:get_identity().id), chat_id, 0)
+	if self.bot_id == nil or self.bot_id_str == nil then
+		errors.raise("RuntimeError", "Telegram bot identity is not initialized")
+	end
+	local thread = identity.new(self.bot_id, chat_id, 0)
 	return {
 		channel_session_id = thread:channel_session_id(),
 		thread_id = thread:session_id(),
 		provider_thread_id = thread:provider_thread_id(),
 		delivery_handle = request.sender_kind == "agent" and request.sender_name or nil,
-		channel_identity = self:get_identity().id,
+		channel_identity = self.bot_id_str,
 	}
 end
 
@@ -349,9 +372,15 @@ function Channel:presentation(chat, target_kind, topic_id, topic_presentation)
 end
 
 -- activation decides whether a message is addressed to this bot, and whether it is old.
-function Channel:activation(message, content, bot_id, bot_username, provider_time_s)
+function Channel:activation(message, content, bot_id, provider_time_s)
 	local explicit_mention = content.rich_mentions_agent
-		or channel.explicitly_mentions_current_bot(content.body, content.entities, bot_id, bot_username)
+		or channel.explicitly_mentions_current_bot(
+			content.body,
+			content.entities,
+			bot_id,
+			self.bot_username_lower,
+			self.bot_at_username
+		)
 	local reply = message.reply_to_message
 	local reply_to_current_bot = false
 	if values.map(reply) then
@@ -371,7 +400,7 @@ end
 local CHAT_TYPES = { private = true, group = true, supergroup = true }
 
 -- read_message reads a message update, or names the reason it was filtered.
-function Channel:read_message(message, bot_id, bot_username, edited)
+function Channel:read_message(message, bot_id, edited)
 	local provider_sender = message.from
 	if values.map(provider_sender) and provider_sender.id == bot_id then
 		return "current_bot_message"
@@ -401,7 +430,7 @@ function Channel:read_message(message, bot_id, bot_username, edited)
 
 	local topic_presentation = self:topic_presentation(message, chat_id, topic_id)
 
-	local content = self:content(message, bot_id, bot_username)
+	local content = self:content(message)
 	if content == nil then
 		return "unsupported_message_content"
 	end
@@ -420,12 +449,11 @@ end
 
 function Channel:handle_message(message, update_id, edited)
 	local bot_id = self.bot_id
-	local bot_username = self.bot_username or ""
 	if bot_id == nil then
 		errors.raise("RuntimeError", "Telegram bot identity is not initialized")
 	end
 
-	local update = self:read_message(message, bot_id, bot_username, edited)
+	local update = self:read_message(message, bot_id, edited)
 	if type(update) == "string" then
 		self:publish("channel.update.filtered", { update_id = update_id, reason = update })
 		return
@@ -435,7 +463,7 @@ function Channel:handle_message(message, update_id, edited)
 	local target_kind = update.chat_type == "private" and "dm" or "group"
 	local presentation = self:presentation(update.chat, target_kind, update.topic_id, update.topic_presentation)
 	local sender = self:sender(message)
-	local activation = self:activation(message, update.content, bot_id, bot_username, update.provider_time_s)
+	local activation = self:activation(message, update.content, bot_id, update.provider_time_s)
 	local reply = message.reply_to_message
 
 	local approved = false
@@ -494,7 +522,7 @@ function Channel:group_review(main)
 	if review ~= nil then
 		return review
 	end
-	local session = bcn.call(".agent." .. bcn.instance.agent, "channel_session", main:channel_session_id(),
+	local session = bcn.call(self.agent_addr, "channel_session", main:channel_session_id(),
 		main:session_id())
 	if session == nil then
 		return nil
@@ -523,7 +551,7 @@ function Channel:group_message(main, chat, sender)
 		target_presentation = presentation,
 		mentions_agent = true,
 		notifies_runtime = true,
-		attachments = {},
+		attachments = values.EMPTY,
 		message_type = "text",
 		metadata = { telegram_event_type = "group", sender_kind = sender.kind },
 	}
@@ -543,12 +571,10 @@ function Channel:queue_reply_backfill(reply, update_id, thread, target_kind, pre
 	if topic_id == nil or topic_id ~= thread.topic_id then
 		return nil
 	end
-	local bot_id = self.bot_id
-	local bot_username = self.bot_username or ""
-	if bot_id == nil then
+	if self.bot_id == nil then
 		errors.raise("RuntimeError", "Telegram bot identity is not initialized")
 	end
-	local content = self:content(reply, bot_id, bot_username)
+	local content = self:content(reply)
 	if content == nil then
 		return tostring(provider_message_id)
 	end
@@ -594,13 +620,13 @@ function Channel:queue_reply_backfill(reply, update_id, thread, target_kind, pre
 	return tostring(provider_message_id)
 end
 
-function Channel:content(message, bot_id, bot_username)
+function Channel:content(message)
 	local body, message_type, entities = channel.text_projection(message)
 	local rich_message = message.rich_message
 	local rich_mentions_agent = false
 	local has_rich_message = values.map(rich_message)
 	if has_rich_message then
-		local rich_view = markdown.renderer(bot_id, bot_username):render(rich_message)
+		local rich_view = self.renderer:render(rich_message)
 		rich_mentions_agent = rich_view.mentions_agent
 		if body == nil then
 			body = rich_view.body
@@ -715,15 +741,10 @@ function Channel:sender(message)
 end
 
 local function entity_list(raw)
-	local out = {}
-	if values.list(raw) then
-		for _, item in ipairs(raw) do
-			if values.map(item) then
-				out[#out + 1] = item
-			end
-		end
+	if values.list(raw) and #raw > 0 then
+		return raw
 	end
-	return out
+	return values.EMPTY
 end
 
 function channel.text_projection(message)
@@ -738,27 +759,30 @@ function channel.text_projection(message)
 	return nil, "message", values.EMPTY
 end
 
-function channel.explicitly_mentions_current_bot(text, entities, bot_id, bot_username)
-	local name = bot_username:lower()
-	local at_name = name ~= "" and ("@" .. name) or ""
+function channel.explicitly_mentions_current_bot(text, entities, bot_id, bot_username_lower, bot_at_username)
+	if #entities == 0 then
+		return false
+	end
 	for _, entity in ipairs(entities) do
-		local entity_type = entity.type
-		if entity_type == "text_mention" then
-			local user = entity.user
-			if values.map(user) and user.id == bot_id then
-				return true
-			end
-		elseif entity_type == "mention" or entity_type == "bot_command" then
-			local entity_text = channel.utf16_entity_text(text, entity)
-			if entity_text ~= nil then
-				if entity_type == "mention" then
-					if at_name ~= "" and entity_text:lower() == at_name then
-						return true
-					end
-				else
-					local _, separator, target = values.rpartition(entity_text, "@")
-					if separator ~= "" and name ~= "" and target:lower() == name then
-						return true
+		if values.map(entity) then
+			local entity_type = entity.type
+			if entity_type == "text_mention" then
+				local user = entity.user
+				if values.map(user) and user.id == bot_id then
+					return true
+				end
+			elseif entity_type == "mention" or entity_type == "bot_command" then
+				local entity_text = channel.utf16_entity_text(text, entity)
+				if entity_text ~= nil then
+					if entity_type == "mention" then
+						if bot_at_username ~= "" and entity_text:lower() == bot_at_username then
+							return true
+						end
+					else
+						local _, separator, target = values.rpartition(entity_text, "@")
+						if separator ~= "" and bot_username_lower ~= "" and target:lower() == bot_username_lower then
+							return true
+						end
 					end
 				end
 			end

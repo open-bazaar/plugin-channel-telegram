@@ -1,12 +1,13 @@
+local bcn = require "bcn"
 local files = require "bcn.attachments"
 local errors = require "errors"
 local values = require "values"
 
 local attachments = {}
 
-local MAX_UPLOAD_BYTES = 50 * 1024 * 1024
-local MAX_RICH_BLOCKS = 500
-local MAX_RICH_DEPTH = 16
+local MAX_UPLOAD_BYTES <const> = 50 * 1024 * 1024
+local MAX_RICH_BLOCKS <const> = 500
+local MAX_RICH_DEPTH <const> = 16
 local RICH_MEDIA = {
 	video = { "mp4", "video/mp4" },
 	animation = { "mp4", "video/mp4" },
@@ -69,16 +70,15 @@ local function media_source(block, message_label)
 		end
 		return source_from_file(selected, "photo", "photo-" .. message_label .. ".jpg", "image/jpeg")
 	end
-	local key = values.str_of(block_type)
-	local media = RICH_MEDIA[key]
+	local media = values.str(block_type) and RICH_MEDIA[block_type] or nil
 	if media == nil then
 		return nil
 	end
-	local value = block[key]
+	local value = block[block_type]
 	if not values.map(value) then
 		return nil
 	end
-	return source_from_file(value, key, key .. "-" .. message_label .. "." .. media[1], media[2])
+	return source_from_file(value, block_type, block_type .. "-" .. message_label .. "." .. media[1], media[2])
 end
 
 -- nested_blocks gathers the blocks nested under this one, spending the budget on its
@@ -117,24 +117,29 @@ end
 
 local function collect_rich_media(blocks, sources, message_label, depth, remaining)
 	if depth > MAX_RICH_DEPTH then
-		return
+		return sources
 	end
 	for _, block in ipairs(blocks) do
 		if remaining[1] <= 0 then
-			return
+			return sources
 		end
 		if values.map(block) then
 			remaining[1] = remaining[1] - 1
 			local found = media_source(block, message_label)
 			if found ~= nil then
-				sources[#sources + 1] = found
+				if sources == nil then
+					sources = { found }
+				else
+					sources[#sources + 1] = found
+				end
 			end
 			local nested = nested_blocks(block, remaining)
 			if nested ~= nil and #nested > 0 then
-				collect_rich_media(nested, sources, message_label, depth + 1, remaining)
+				sources = collect_rich_media(nested, sources, message_label, depth + 1, remaining)
 			end
 		end
 	end
+	return sources
 end
 
 local FILES = {
@@ -146,48 +151,67 @@ local FILES = {
 	{ "document", "document", "bin", nil },
 }
 
-function attachments.sources(message)
+local function message_label_for(message, cached)
+	if cached ~= nil then
+		return cached
+	end
 	local message_id = message.message_id
-	local message_label = values.int(message_id) and tostring(message_id) or "message"
-	local sources = {}
+	return values.int(message_id) and tostring(message_id) or "message"
+end
+
+function attachments.sources(message)
+	local sources
+	local message_label
 
 	local selected_photo = largest_photo(message.photo)
 	if selected_photo ~= nil then
+		message_label = message_label_for(message, message_label)
 		local found = source_from_file(selected_photo, "photo", "photo-" .. message_label .. ".jpg", "image/jpeg")
 		if found ~= nil then
-			sources[#sources + 1] = found
+			sources = { found }
 		end
 	end
 
 	local animation = message.animation
 	for _, file in ipairs(FILES) do
-		local field_name, kind, fallback_suffix, default_media_type = file[1], file[2], file[3], file[4]
+		local field_name = file[1]
 		local value = message[field_name]
-		local skip = not values.map(value)
-		if not skip and field_name == "document" and values.map(animation) then
-			local animation_file_id = animation.file_id
-			skip = values.str(animation_file_id) and animation_file_id == value.file_id
-		end
-		if not skip then
-			local found = source_from_file(value, kind, kind .. "-" .. message_label .. "." .. fallback_suffix,
-				default_media_type)
-			if found ~= nil then
-				sources[#sources + 1] = found
+		if values.map(value) then
+			local skip = false
+			if field_name == "document" and values.map(animation) then
+				local animation_file_id = animation.file_id
+				skip = values.str(animation_file_id) and animation_file_id == value.file_id
+			end
+			if not skip then
+				message_label = message_label_for(message, message_label)
+				local kind = file[2]
+				local found = source_from_file(value, kind, kind .. "-" .. message_label .. "." .. file[3], file[4])
+				if found ~= nil then
+					if sources == nil then
+						sources = { found }
+					else
+						sources[#sources + 1] = found
+					end
+				end
 			end
 		end
 	end
 
 	local rich_message = message.rich_message
 	if values.map(rich_message) and values.list(rich_message.blocks) then
-		collect_rich_media(rich_message.blocks, sources, message_label, 0, { MAX_RICH_BLOCKS })
+		message_label = message_label_for(message, message_label)
+		sources = collect_rich_media(rich_message.blocks, sources, message_label, 0, { MAX_RICH_BLOCKS })
 	end
-	return sources
+	return sources or values.EMPTY
 end
 
 -- inbound is each source as an inbound attachment; the agent fetches it once the
 -- conversation is let in, by its file_id.
 function attachments.inbound(sources)
-	local out = {}
+	if #sources == 0 then
+		return values.EMPTY
+	end
+	local out = table.create(#sources, 0)
 	for i, s in ipairs(sources) do
 		out[i] = { name = s.name, kind = s.kind, state = "ready", media_type = s.media_type, ref = s.file_id }
 	end
@@ -233,31 +257,57 @@ local function open_outbound_file(attachment)
 	return file
 end
 
--- prepare_outbound checks each attachment before anything is sent.
-function attachments.prepare_outbound(list)
-	local prepared = {}
+function attachments.release_stamps(prepared)
+	if prepared == nil then
+		return
+	end
+	for i = 1, #prepared do
+		local item = prepared[i]
+		if item.stamp ~= nil then
+			local stamp = item.stamp
+			item.stamp = nil
+			pcall(files.release, stamp)
+		end
+	end
+end
+
+local function prepare_outbound_inner(list, prepared)
 	for _, attachment in ipairs(list) do
 		if attachment.name:find("[\r\n]") then
 			errors.raise("ValueError",
-				"Telegram attachment filename contains a line break: " .. values.repr(attachment.name))
+				"Telegram attachment filename contains a line break: " .. bcn.json.encode(attachment.name))
 		end
-		local media_type = attachment.media_type or "application/octet-stream"
+		local media_type = attachment.media_type
+		if not values.str(media_type) or media_type == "" then
+			local guessed = bcn.mime.type(attachment.name)
+			media_type = guessed ~= "" and guessed or "application/octet-stream"
+		end
 		if media_type:find("[\r\n]") then
 			errors.raise("ValueError", "Telegram attachment media type contains a line break: " .. attachment.name)
 		end
 		local file = open_outbound_file(attachment)
-		if attachment.size_bytes ~= nil and file.size_bytes ~= attachment.size_bytes then
-			errors.raise("ValueError", "Telegram attachment size does not match its descriptor: " .. attachment.name)
-		end
-		if attachment.sha256 ~= nil and file.sha256 ~= attachment.sha256 then
-			errors.raise("ValueError", "Telegram attachment digest does not match its descriptor: " .. attachment.name)
-		end
 		prepared[#prepared + 1] = {
 			descriptor = attachment,
 			media_type = media_type,
 			size_bytes = file.size_bytes,
 			stamp = file.stamp,
 		}
+		if attachment.size_bytes ~= nil and file.size_bytes ~= attachment.size_bytes then
+			errors.raise("ValueError", "Telegram attachment size does not match its descriptor: " .. attachment.name)
+		end
+		if attachment.sha256 ~= nil and file.sha256 ~= attachment.sha256 then
+			errors.raise("ValueError", "Telegram attachment digest does not match its descriptor: " .. attachment.name)
+		end
+	end
+end
+
+-- prepare_outbound checks each attachment before anything is sent.
+function attachments.prepare_outbound(list)
+	local prepared = table.create(#list, 0)
+	local ok, err = pcall(prepare_outbound_inner, list, prepared)
+	if not ok then
+		attachments.release_stamps(prepared)
+		error(err, 0)
 	end
 	return prepared
 end

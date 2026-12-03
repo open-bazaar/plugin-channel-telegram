@@ -4,7 +4,7 @@ local values = require "values"
 
 local identity = {}
 
-local PROVIDER_PREFIX = "telegram"
+local PROVIDER_PREFIX <const> = "telegram"
 
 -- A Telegram conversation, addressed the way Telegram itself addresses it.
 --
