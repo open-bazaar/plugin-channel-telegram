@@ -76,8 +76,11 @@ function Channel.init(self, input, token)
 	self.bot_id = nil
 	self.bot_id_str = nil
 	self.bot_username = nil
+	self.bot_username_lower = nil
+	self.bot_at_username = nil
 	self.bot_first_name = nil
 	self.identity_table = nil
+	self.renderer = nil
 	self.typing = {}
 	self.topic_display_names = {}
 	self.reviews = {}
@@ -170,11 +173,14 @@ function Channel:start(timeout)
 		self.bot_id = bot_id
 		self.bot_id_str = tostring(bot_id)
 		self.bot_username = values.str(username) and username or nil
+		self.bot_username_lower = self.bot_username and self.bot_username:lower() or ""
+		self.bot_at_username = self.bot_username_lower ~= "" and ("@" .. self.bot_username_lower) or ""
 		self.bot_first_name = first_name
 		self.identity_table = {
 			id = self.bot_id_str,
 			name = self.bot_username and self.bot_username .. "(" .. first_name .. ")" or first_name,
 		}
+		self.renderer = markdown.renderer(bot_id, self.bot_username or "")
 		if deadline - bcn.monotonic_ms() <= 0 then
 			errors.raise("TimeoutError", "Telegram channel startup deadline expired")
 		end
@@ -195,8 +201,11 @@ function Channel:start(timeout)
 		self.bot_id = nil
 		self.bot_id_str = nil
 		self.bot_username = nil
+		self.bot_username_lower = nil
+		self.bot_at_username = nil
 		self.bot_first_name = nil
 		self.identity_table = nil
+		self.renderer = nil
 		error(err, 0)
 	end
 end
@@ -210,8 +219,11 @@ function Channel:stop(_)
 	self.bot_id = nil
 	self.bot_id_str = nil
 	self.bot_username = nil
+	self.bot_username_lower = nil
+	self.bot_at_username = nil
 	self.bot_first_name = nil
 	self.identity_table = nil
+	self.renderer = nil
 end
 
 local TYPING = {
@@ -361,8 +373,15 @@ end
 
 -- activation decides whether a message is addressed to this bot, and whether it is old.
 function Channel:activation(message, content, bot_id, bot_username, provider_time_s)
+	local use_cached = self.bot_at_username ~= nil and (self.bot_username or "") == bot_username
 	local explicit_mention = content.rich_mentions_agent
-		or channel.explicitly_mentions_current_bot(content.body, content.entities, bot_id, bot_username)
+		or (#content.entities > 0 and channel.explicitly_mentions_current_bot(
+			content.body,
+			content.entities,
+			bot_id,
+			use_cached and self.bot_username_lower or bot_username,
+			use_cached and self.bot_at_username or nil
+		))
 	local reply = message.reply_to_message
 	local reply_to_current_bot = false
 	if values.map(reply) then
@@ -611,7 +630,9 @@ function Channel:content(message, bot_id, bot_username)
 	local rich_mentions_agent = false
 	local has_rich_message = values.map(rich_message)
 	if has_rich_message then
-		local rich_view = markdown.renderer(bot_id, bot_username):render(rich_message)
+		local renderer = (self.renderer ~= nil and self.bot_id == bot_id and (self.bot_username or "") == bot_username)
+			and self.renderer or markdown.renderer(bot_id, bot_username)
+		local rich_view = renderer:render(rich_message)
 		rich_mentions_agent = rich_view.mentions_agent
 		if body == nil then
 			body = rich_view.body
@@ -726,15 +747,10 @@ function Channel:sender(message)
 end
 
 local function entity_list(raw)
-	local out = {}
-	if values.list(raw) then
-		for _, item in ipairs(raw) do
-			if values.map(item) then
-				out[#out + 1] = item
-			end
-		end
+	if values.list(raw) and #raw > 0 then
+		return raw
 	end
-	return out
+	return values.EMPTY
 end
 
 function channel.text_projection(message)
@@ -749,27 +765,34 @@ function channel.text_projection(message)
 	return nil, "message", values.EMPTY
 end
 
-function channel.explicitly_mentions_current_bot(text, entities, bot_id, bot_username)
-	local name = bot_username:lower()
-	local at_name = name ~= "" and ("@" .. name) or ""
+function channel.explicitly_mentions_current_bot(text, entities, bot_id, bot_username, at_name)
+	if #entities == 0 then
+		return false
+	end
+	local name = at_name ~= nil and bot_username or bot_username:lower()
+	if at_name == nil then
+		at_name = name ~= "" and ("@" .. name) or ""
+	end
 	for _, entity in ipairs(entities) do
-		local entity_type = entity.type
-		if entity_type == "text_mention" then
-			local user = entity.user
-			if values.map(user) and user.id == bot_id then
-				return true
-			end
-		elseif entity_type == "mention" or entity_type == "bot_command" then
-			local entity_text = channel.utf16_entity_text(text, entity)
-			if entity_text ~= nil then
-				if entity_type == "mention" then
-					if at_name ~= "" and entity_text:lower() == at_name then
-						return true
-					end
-				else
-					local _, separator, target = values.rpartition(entity_text, "@")
-					if separator ~= "" and name ~= "" and target:lower() == name then
-						return true
+		if values.map(entity) then
+			local entity_type = entity.type
+			if entity_type == "text_mention" then
+				local user = entity.user
+				if values.map(user) and user.id == bot_id then
+					return true
+				end
+			elseif entity_type == "mention" or entity_type == "bot_command" then
+				local entity_text = channel.utf16_entity_text(text, entity)
+				if entity_text ~= nil then
+					if entity_type == "mention" then
+						if at_name ~= "" and entity_text:lower() == at_name then
+							return true
+						end
+					else
+						local _, separator, target = values.rpartition(entity_text, "@")
+						if separator ~= "" and name ~= "" and target:lower() == name then
+							return true
+						end
 					end
 				end
 			end

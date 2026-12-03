@@ -10,33 +10,100 @@ local outbound = {}
 local MAX_RICH_MARKDOWN_BYTES <const> = 32768
 local MAX_RICH_BLOCKS <const> = 500
 
-local function is_lua_ws(b)
-	return b == 32 or (b >= 9 and b <= 13)
+-- space_width returns the byte width (1..3) of a Python/bcn.text Unicode space at
+-- line[pos], or 0 when line[pos] does not start one.
+local function space_width(line, pos, n)
+	local b = line:byte(pos)
+	if b == nil then
+		return 0
+	end
+	if b < 0x80 then
+		if b == 32 or (b >= 9 and b <= 13) or (b >= 28 and b <= 31) then
+			return 1
+		end
+		return 0
+	end
+	if b == 0xC2 then
+		if pos + 1 <= n then
+			local b2 = line:byte(pos + 1)
+			if b2 == 0x85 or b2 == 0xA0 then
+				return 2
+			end
+		end
+		return 0
+	end
+	if pos + 2 <= n then
+		if b == 0xE2 then
+			local b2, b3 = line:byte(pos + 1, pos + 2)
+			if b2 == 0x80 then
+				if (b3 >= 0x80 and b3 <= 0x8A) or b3 == 0xA8 or b3 == 0xA9 or b3 == 0xAF then
+					return 3
+				end
+			elseif b2 == 0x81 and b3 == 0x9F then
+				return 3
+			end
+		elseif b == 0xE3 then
+			local b2, b3 = line:byte(pos + 1, pos + 2)
+			if b2 == 0x80 and b3 == 0x80 then
+				return 3
+			end
+		elseif b == 0xE1 then
+			local b2, b3 = line:byte(pos + 1, pos + 2)
+			if b2 == 0x9A and b3 == 0x80 then
+				return 3
+			end
+		end
+	end
+	return 0
 end
 
 local function first_non_space(line)
-	return line:find("[^%s\28-\31]")
+	local n = #line
+	local i = line:find("[^%s\28-\31]")
+	while i ~= nil do
+		if line:byte(i) < 0x80 then
+			return i
+		end
+		local w = space_width(line, i, n)
+		if w == 0 then
+			return i
+		end
+		i = line:find("[^%s\28-\31]", i + w)
+	end
+	return nil
 end
 
 local function rest_is_blank(line, pos)
-	return line:find("[^%s\28-\31]", pos) == nil
+	local n = #line
+	local i = line:find("[^%s\28-\31]", pos)
+	while i ~= nil do
+		if line:byte(i) < 0x80 then
+			return false
+		end
+		local w = space_width(line, i, n)
+		if w == 0 then
+			return false
+		end
+		i = line:find("[^%s\28-\31]", i + w)
+	end
+	return true
 end
 
 -- fence returns the opening fence byte ('`' or '~'), run length (>= 3), and the byte
 -- position immediately after the fence run; nil if line does not open a fence.
-local function fence(line)
-	local n = #line
-	local i = 1
-	while i <= n and is_lua_ws(line:byte(i)) do
-		i = i + 1
+local function fence(line, first)
+	local i = first
+	if i == nil then
+		i = first_non_space(line)
 	end
-	if i > n then
+	if i == nil then
 		return nil
 	end
 	local b = line:byte(i)
 	if b ~= 96 and b ~= 126 then
 		return nil
 	end
+	local n = #line
 	local j = i + 1
 	while j <= n and line:byte(j) == b do
 		j = j + 1
@@ -48,8 +115,31 @@ local function fence(line)
 	return b, len, j
 end
 
-local function list_item(line)
-	return line:find "^%s*[-*+]%s" or line:find "^%s*%d+[.)]%s"
+-- list_item matches 0.3's ^\s*(?:[-*+]|\d+[.)])\s starting at the known first non-space byte.
+local function list_item(line, first)
+	local n = #line
+	local b = line:byte(first)
+	local after
+	if b == 45 or b == 42 or b == 43 then -- '-', '*', '+'
+		after = first + 1
+	elseif b >= 48 and b <= 57 then -- '0'..'9'
+		local j = first + 1
+		while j <= n do
+			local d = line:byte(j)
+			if d < 48 or d > 57 then
+				break
+			end
+			j = j + 1
+		end
+		local sep = line:byte(j)
+		if sep ~= 46 and sep ~= 41 then -- '.' or ')'
+			return false
+		end
+		after = j + 1
+	else
+		return false
+	end
+	return space_width(line, after, n) > 0
 end
 
 -- only_byte reports whether line[start_pos..end_pos] is non-empty and all byte b.
@@ -68,7 +158,14 @@ local function only_byte(text, b, start_pos, end_pos)
 end
 
 local function step_block_count(line, count, open_byte, open_len)
-	local fbyte, flen, rest_pos = fence(line)
+	local first = first_non_space(line)
+	if first == nil then
+		if open_byte ~= nil then
+			return count, open_byte, open_len
+		end
+		return count, nil, 0
+	end
+	local fbyte, flen, rest_pos = fence(line, first)
 	if open_byte ~= nil then
 		if fbyte == open_byte and flen >= open_len and rest_is_blank(line, rest_pos) then
 			return count, nil, 0
@@ -77,11 +174,7 @@ local function step_block_count(line, count, open_byte, open_len)
 	elseif fbyte ~= nil then
 		return count + 1, fbyte, flen
 	end
-	local first = first_non_space(line)
-	if first == nil then
-		return count, nil, 0
-	end
-	if list_item(line) then
+	if list_item(line, first) then
 		return count + 3, nil, 0
 	end
 	local b = line:byte(first)
@@ -116,20 +209,21 @@ local function markdown_blocks(markdown)
 		local first = first_non_space(line)
 		local blank = first == nil
 		if fence_byte == nil then
-			local fbyte, flen = fence(line)
-			if fbyte ~= nil then
-				fence_byte = fbyte
-				fence_length = flen
+			if not blank then
+				local fbyte, flen = fence(line, first)
+				if fbyte ~= nil then
+					fence_byte = fbyte
+					fence_length = flen
+				end
 			end
 		elseif not blank and line:byte(first) == fence_byte then
-			-- Closing fence starts with >= fence_length fence bytes followed by end/whitespace.
+			-- Closing fence starts with >= fence_length fence bytes followed by end or Unicode whitespace.
 			local n = #line
-			local j = first
-			while j <= n and not is_lua_ws(line:byte(j)) do
+			local j = first + 1
+			while j <= n and line:byte(j) == fence_byte do
 				j = j + 1
 			end
-			local token_len = j - first
-			if token_len >= fence_length and only_byte(line, fence_byte, first, j - 1) then
+			if j - first >= fence_length and (j > n or space_width(line, j, n) > 0) then
 				fence_byte = nil
 				fence_length = 0
 			end

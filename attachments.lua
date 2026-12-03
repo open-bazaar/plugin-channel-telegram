@@ -117,24 +117,29 @@ end
 
 local function collect_rich_media(blocks, sources, message_label, depth, remaining)
 	if depth > MAX_RICH_DEPTH then
-		return
+		return sources
 	end
 	for _, block in ipairs(blocks) do
 		if remaining[1] <= 0 then
-			return
+			return sources
 		end
 		if values.map(block) then
 			remaining[1] = remaining[1] - 1
 			local found = media_source(block, message_label)
 			if found ~= nil then
-				sources[#sources + 1] = found
+				if sources == nil then
+					sources = { found }
+				else
+					sources[#sources + 1] = found
+				end
 			end
 			local nested = nested_blocks(block, remaining)
 			if nested ~= nil and #nested > 0 then
-				collect_rich_media(nested, sources, message_label, depth + 1, remaining)
+				sources = collect_rich_media(nested, sources, message_label, depth + 1, remaining)
 			end
 		end
 	end
+	return sources
 end
 
 local FILES = {
@@ -146,42 +151,58 @@ local FILES = {
 	{ "document", "document", "bin", nil },
 }
 
-function attachments.sources(message)
+local function message_label_for(message, cached)
+	if cached ~= nil then
+		return cached
+	end
 	local message_id = message.message_id
-	local message_label = values.int(message_id) and tostring(message_id) or "message"
-	local sources = {}
+	return values.int(message_id) and tostring(message_id) or "message"
+end
+
+function attachments.sources(message)
+	local sources
+	local message_label
 
 	local selected_photo = largest_photo(message.photo)
 	if selected_photo ~= nil then
+		message_label = message_label_for(message, message_label)
 		local found = source_from_file(selected_photo, "photo", "photo-" .. message_label .. ".jpg", "image/jpeg")
 		if found ~= nil then
-			sources[#sources + 1] = found
+			sources = { found }
 		end
 	end
 
 	local animation = message.animation
 	for _, file in ipairs(FILES) do
-		local field_name, kind, fallback_suffix, default_media_type = file[1], file[2], file[3], file[4]
+		local field_name = file[1]
 		local value = message[field_name]
-		local skip = not values.map(value)
-		if not skip and field_name == "document" and values.map(animation) then
-			local animation_file_id = animation.file_id
-			skip = values.str(animation_file_id) and animation_file_id == value.file_id
-		end
-		if not skip then
-			local found = source_from_file(value, kind, kind .. "-" .. message_label .. "." .. fallback_suffix,
-				default_media_type)
-			if found ~= nil then
-				sources[#sources + 1] = found
+		if values.map(value) then
+			local skip = false
+			if field_name == "document" and values.map(animation) then
+				local animation_file_id = animation.file_id
+				skip = values.str(animation_file_id) and animation_file_id == value.file_id
+			end
+			if not skip then
+				message_label = message_label_for(message, message_label)
+				local kind = file[2]
+				local found = source_from_file(value, kind, kind .. "-" .. message_label .. "." .. file[3], file[4])
+				if found ~= nil then
+					if sources == nil then
+						sources = { found }
+					else
+						sources[#sources + 1] = found
+					end
+				end
 			end
 		end
 	end
 
 	local rich_message = message.rich_message
 	if values.map(rich_message) and values.list(rich_message.blocks) then
-		collect_rich_media(rich_message.blocks, sources, message_label, 0, { MAX_RICH_BLOCKS })
+		message_label = message_label_for(message, message_label)
+		sources = collect_rich_media(rich_message.blocks, sources, message_label, 0, { MAX_RICH_BLOCKS })
 	end
-	return sources
+	return sources or values.EMPTY
 end
 
 -- inbound is each source as an inbound attachment; the agent fetches it once the
