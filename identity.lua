@@ -84,4 +84,17 @@ function identity.parse_provider_thread_id(value)
 	return identity.new(bot_id, chat_id, topic_id)
 end
 
+-- conversation_key derives a shared cross-bot key for a group/topic conversation
+-- offline, returning nil for non-group targets or @username addresses.
+function identity.conversation_key(target)
+	if type(target) ~= "table" or target.kind ~= "group" then
+		return nil
+	end
+	local address = identity.parse_provider_thread_id(target.thread_id)
+	if type(address.chat_id) == "string" then
+		return nil
+	end
+	return string.format("[%d, %d]", address.chat_id, address.topic_id)
+end
+
 return identity

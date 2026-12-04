@@ -2,6 +2,7 @@
 local bcn = require "bcn"
 local attachments = require "attachments"
 local errors = require "errors"
+local identity = require "identity"
 local outbound = require "outbound"
 local values = require "values"
 
@@ -72,6 +73,9 @@ bcn.start {
 	end),
 	identity = guard(function()
 		return current():get_identity()
+	end),
+	conversation_key = guard(function(target)
+		return identity.conversation_key(target)
 	end),
 	dm_address = guard(function(request)
 		return current():dm_address(request)
