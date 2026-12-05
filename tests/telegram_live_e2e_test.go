@@ -283,7 +283,11 @@ func TestLiveTelegramE2E(t *testing.T) {
 		}
 		mention := "@" + me.Username
 		target := func(topic int64) channeltest.Target {
-			return channeltest.Target{ID: fmt.Sprintf("%d:%d", chatID, topic), ProviderThread: fmt.Sprintf("telegram:%d:%d:%d", me.ID, chatID, topic)}
+			return channeltest.Target{
+				ID:              fmt.Sprintf("%d:%d", chatID, topic),
+				ProviderThread:  fmt.Sprintf("telegram:%d:%d:%d", me.ID, chatID, topic),
+				ConversationKey: fmt.Sprintf("[%d, %d]", chatID, topic),
+			}
 		}
 		inbox := &tgInbox{bot: driver}
 		if err := inbox.skipBacklog(context.Background()); err != nil {
